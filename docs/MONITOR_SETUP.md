@@ -56,20 +56,53 @@ Send `/monitor` to the bot:
 Fine-tune one limit with `/monitor_set <name> <number>`, e.g. `/monitor_set pip 80`.
 Names: `amps_pct` (15 %), `hz` (2), `pip` (100 psi), `pd` (150 psi), `temp` (10 °F), `vib` (0.3 G),
 `silent_min` (45 min without a value = "reading lost"), `silent_x_interval` (6),
-`zero_min` (5 min at exactly 0 on a running well).
+`zero_min` (5 min at exactly 0), `frozen_min` (60 min unchanged), `frozen_temp_min` (480 min for intake temperature).
+
+Shutdown and restart-attempt limits (also changeable with `/monitor_set`):
+`vib_stop_g` (0.15 G: at or below = stopped vibration), `vib_run_g` (0.20 G), `pip_rise_stop_psi` (3 psi),
+`min_stop_sec` (90 s: shorter shutdowns are ignored), `min_attempt_sec` (60 s: shortest restart attempt, measured
+from the last stopped reading before it to the first stopped reading after it),
+`attempt_min_signals` (2 signs needed for an attempt seen on the gauges), `attempt_window_min` (2 min),
+`attempt_pip_fall_psi` (5 psi), `attempt_pd_rise_psi` (20 psi), `attempt_tm_rise_f` (1 °F),
+`restart_ok_min` (10 min), `restart_pip_recover_pct` (50 %), `short_run_min` (30 min), `long_stop_h` (6 h),
+`frequent_trips` (3), `abnormal_window_min` (30 min), `abnormal_amps_high_pct` (120 %), `abnormal_amps_low_pct` (50 %),
+`abnormal_pip_drop_psi` (10 psi), `sensor_confirm_psi` (10 psi), `power_confirm_min` (10 min),
+`reason_grace_min` (15 min), `shutdown_gap_min` (10 min), `outage_gap_min` (60 min).
 
 Only your chat (MONITOR_CHAT_ID) can use these buttons.
 
 ## What the report flags (most important first)
 
 1. **Missing from export** — wells in the export list with no file in the zip.
-2. **Stopped now** — with the shutdown reason; and **stops / starts** during the period.
+2. **Stopped now** — with the shutdown reason; ⏰ when it has been stopped 6 h or more.
+   **Shutdowns (stop → restart)** — every shutdown with start, end, duration and reason, judged from the power
+   data (Status-Motor, Hz, amps) AND the downhole gauges on every well, because often only vibration, PIP, Pd and
+   temperatures change. A shutdown seen on the gauges starts at the minute PIP started rising while vibration is
+   ≤ 0.15 G. If the power data still says running, it is reported "power data did not show it" and the power data
+   is flagged as suspect. Shutdowns under 90 s are ignored. A stop inside a data gap starts at the last data before
+   the gap; if the data ends while stopped, the duration counts to the end of the data ("data ends hh:mm").
+   Inside a shutdown, every **restart attempt** gets its own line ("⚠️ restart attempt 18:48 → tripped 19:01
+   (13 min) — Motor Current OL Alarm"). An attempt is: one power reading of running (Status-Motor Running,
+   Hz > 0.1 or amps > 5); or at least 2 of these on the gauges within 2 min — vibration back above 0.15 G, PIP falls
+   5 psi, Pd rises 20 psi, motor temp rises; or a new shutdown reason while stopped. A run ends the shutdown only
+   if it lasts 10 min or more, does not end in a trip and PIP comes back at least half way to its level before the
+   stop (or if it lasts 30 min or more); a restart that stops again within 30 min is marked "⚠️ short run".
+   Also shown: "🔁 N restart attempts, all failed", "⚠️ frequent trips (N)" (3 or more shutdowns), "no reason
+   logged", "↩️ backspin seen" (Status-Backspin or negative Hz) and "⚠️ abnormal restart" (in the first 30 min:
+   amps above 120 % or below 50 % of before the stop, or PIP not dropping). Stops, restarts and attempts seen on the
+   gauges also appear in the Last SD table, and everything is on the Shutdowns sheet of the Excel file.
+   **Data gaps** (60 min or more, data came back) and **Trend alerts** (dashboard rules: PIP rising > 25 psi,
+   PIP drop ≥ 50 psi, PIP below 200 psi, vibration above 2 G or doubled, motor temp rising > 5 °F) are listed too.
 3. **No data at all** — every reading of the well went silent (comms lost?).
 4. **Readings lost** — one reading went silent while others still report (e.g. no motor amps).
    A reading that never had values for that well is not counted.
-5. **Gauges reading 0 on a running well** — e.g. intake pressure and vibration dropped to 0.
-6. **Sudden changes** — last 30 min vs the 2 hours before, beyond the limits above.
-7. Your existing shift-SD tables: shutdown reason changes, downtime indicator changes, sensor events,
+5. **Gauges reading 0** on a running well or a well without power data — recent ones (🔸 started …) first.
+6. **Frozen readings** — the exact same value for 1 h or more (intake temperature: 8 h; Hz is not checked,
+   fixed speed is normal). A temperature stuck at 14.0 °F is marked "sensor fault value". Recent ones first.
+7. **Changes on wells without power data** — wells whose export has no Hz / amps; their pressure,
+   temperature and vibration changes get their own section, with a hint (vibration ≈ 0 → "looks stopped").
+8. **Sudden changes** — last 30 min vs the 2 hours before, beyond the limits above.
+9. Your existing shift-SD tables: shutdown reason changes, downtime indicator changes, sensor events,
    PIP/vibration start-stop changes.
 
 Items that were not in the previous report are marked 🆕 (NEW in the email).
