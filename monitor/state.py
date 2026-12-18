@@ -25,7 +25,8 @@ def load(path=STATE_FILE):
         with open(path, "r", encoding="utf-8") as f:
             saved = json.load(f)
         if isinstance(saved, dict):
-            limits = {**st["limits"], **(saved.get("limits") or {})}
+            old = saved.get("limits") or {}
+            limits = {k: old.get(k, v) for k, v in st["limits"].items()}   # drops limits that no longer exist
             st.update(saved)
             st["limits"] = limits
     except (OSError, ValueError):

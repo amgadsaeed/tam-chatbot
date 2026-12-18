@@ -151,7 +151,7 @@ def _changes(well, tag, s, limits):
 
 def _analyze_well(well, df, ts, now, limits):
     out = {"lost": [], "comms": None, "zero": [], "frozen": [], "stopped": None, "events": [], "changes": [],
-           "shutdowns": [], "outages": [], "trends": [], "unjudged": False}
+           "shutdowns": [], "outages": [], "trends": [], "unjudged": False, "frequent": 0, "power_suspect": False}
     now = pd.Timestamp(now)
     series = {tag: _series(df, ts, _col(df, pre)) for tag, pre in LIVE_TAGS.items()}
     have = {t: s for t, s in series.items() if len(s)}
@@ -273,15 +273,20 @@ def _analyze_well(well, df, ts, now, limits):
     info = SD.shutdown_events(well, df, ts, now, limits)
     out["shutdowns"], out["outages"] = info["events"], info["outages"]
     out["unjudged"] = no_power and not info["judged"]
+    out["frequent"], out["power_suspect"] = info.get("frequent", 0), info.get("power_suspect", False)
     if info["judged"]:
         out["trends"] = SD.trend_alerts(well, df, ts, info["events"], limits, rows=info["rows"])
-    if no_power and running is None and info["events"] and info["events"][-1]["ongoing"]:
-        e = info["events"][-1]
+    last_ev = info["events"][-1] if info["events"] else None
+    if last_ev and last_ev["ongoing"] and last_ev["method"] == "vibration + PIP" and not out["stopped"]:
         running = False
-        out["stopped"] = {"well": well, "since": e["start"], "reason": "vibration ≈ 0 and PIP rising (no power data)"}
+        out["stopped"] = {"well": well, "since": last_ev["start"],
+                          "reason": "vibration ≈ 0 and PIP rising " + ("— power data did not show it"
+                                                                       if last_ev.get("power_missed") else "(no power data)")}
+        if last_ev.get("power_missed"):
+            status = "Stopped — " + out["stopped"]["reason"]
 
     guess = ""
-    if no_power and running is None and not out["comms"]:
+    if no_power and running is not True and not out["comms"]:
         vib = [have[t] for t in ("Vib X", "Vib Y") if t in have]
         if vib:
             nowv = max(float(v.iloc[-1]) for v in vib)
@@ -321,7 +326,7 @@ def analyze(zip_path, expected_wells, prev, limits, now):
 
     r = {"missing_wells": missing, "stopped": [], "events": [], "lost": [], "comms_lost": [], "zero": [],
          "frozen": [], "changes": [], "wells": [], "unreadable": [], "no_power_wells": [],
-         "shutdowns": [], "outages": [], "trends": [], "unjudged": []}
+         "shutdowns": [], "outages": [], "trends": [], "unjudged": [], "frequent_trips": {}, "power_suspect": []}
     lines = {}
     for well, f in sorted(by_well.items(), key=lambda kv: kv[0].upper()):
         df, ts = sds_common.read_table(f)
@@ -344,6 +349,10 @@ def analyze(zip_path, expected_wells, prev, limits, now):
         r["trends"] += o["trends"]
         if o["unjudged"]:
             r["unjudged"].append(well)
+        if o["frequent"]:
+            r["frequent_trips"][well] = o["frequent"]
+        if o["power_suspect"]:
+            r["power_suspect"].append(well)
         if o["line"]["no_power"] and (o["line"]["running"] is None or o["shutdowns"]):
             r["no_power_wells"].append(well)
         r["changes"] += o["changes"]
@@ -355,15 +364,24 @@ def analyze(zip_path, expected_wells, prev, limits, now):
 
     sds = _shift_sds(zip_path)
     r.update({k: sds[k] for k in ("sd", "dt", "sensor", "pipvib")})
-    # Last SD table: add the stops/restarts found from vibration + PIP on wells without power data
+    # Last SD table: add the stops, restarts and restart attempts seen only on the gauges (vibration + PIP)
     extra = {}
+    iso = lambda x: x.replace(" ", "T") + ":00"  # noqa: E731
     for e in r["shutdowns"]:
-        if e["method"] != "vibration + PIP":
-            continue
-        extra.setdefault(e["well"], []).append([e["start"].replace(" ", "T") + ":00",
-                                                "Stopped — vibration ≈ 0, PIP rising (no power data)"])
-        if e["end"]:
-            extra[e["well"]].append([e["end"].replace(" ", "T") + ":00", "Restarted — vibration back, PIP falling"])
+        items = extra.setdefault(e["well"], [])
+        if e["method"] == "vibration + PIP":
+            items.append([iso(e["start"]), "Stopped — vibration ≈ 0, PIP rising ("
+                          + ("power data did not show it" if e.get("power_missed") else "no power data") + ")"])
+            if e["end"]:
+                items.append([iso(e["end"]), "Restarted — vibration back, PIP falling"])
+        for a in e.get("attempts", []):
+            if a["source"] != "vibration + PIP":
+                continue
+            items.append([iso(a["start"]), "Restart attempt — vibration back, PIP falling (seen on gauges)"])
+            if a["end"]:
+                items.append([iso(a["end"]), ("Tripped again — " + a["reason"]) if a["reason"]
+                              else "Stopped again — vibration ≈ 0, PIP rising"])
+    extra = {w: v for w, v in extra.items() if v}
     for w, items in extra.items():
         base = [x for x in r["sd"] if x[0] == w]
         n0 = max((x[1] for x in base), default=0)
@@ -383,6 +401,7 @@ def analyze(zip_path, expected_wells, prev, limits, now):
     keys += [f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}" for x in r["changes"]]
     keys += [f"sd|{x[0]}|{x[2]}|{x[3]}" for x in r["sd"]]
     keys += [f"sdev|{x['well']}|{x['start']}|{x['end']}" for x in r["shutdowns"]]
+    keys += [f"try|{e['well']}|{a['start']}" for e in r["shutdowns"] for a in e.get("attempts", [])]
     keys += [f"gap|{x['well']}|{x['start']}" for x in r["outages"]]
     keys += [f"trend|{x['well']}|{x['kind']}" for x in r["trends"]]
     keys += [f"dt|{x[0]}|{x[2]}" for x in r["dt"]]
@@ -406,6 +425,7 @@ def key_of(section, item):
         "zero": lambda: f"zero|{x['well']}|{x['tag']}|{x['since']}",
         "frozen": lambda: f"frz|{x['well']}|{x['tag']}|{x['since']}",
         "shutdowns": lambda: f"sdev|{x['well']}|{x['start']}|{x['end']}",
+        "attempts": lambda: f"try|{x['well']}|{x['start']}",
         "outages": lambda: f"gap|{x['well']}|{x['start']}",
         "trends": lambda: f"trend|{x['well']}|{x['kind']}",
         "changes": lambda: f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}",

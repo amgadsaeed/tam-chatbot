@@ -64,7 +64,9 @@ def sections(r):
         return any(key_of(sec, x) in new for x in items)
 
     S.append(("❌", "Missing from export", [(w, "", [], key_of("missing", w) in new) for w in r["missing_wells"]]))
-    S.append(("🛑", "Stopped now", [(x["well"], (x["reason"] or "reason not shown")
+    long_stop = {e["well"]: e["hours"] for e in r.get("shutdowns", []) if e["ongoing"] and e.get("long")}
+    S.append(("🛑", "Stopped now", [(x["well"], (f"⏰ stopped {long_stop[x['well']]:.1f} h — " if x["well"] in long_stop else "")
+                                     + (x["reason"] or "reason not shown")
                                      + (f", since {t(x['since'])}" if x["since"] else ""), [],
                                      isnew("stopped", [x])) for x in r["stopped"]]))
     def tg(times):
@@ -75,14 +77,61 @@ def sections(r):
         return t
 
     sdrows = []
+    freq, suspect = r.get("frequent_trips") or {}, set(r.get("power_suspect") or [])
+    no_power_wells = set(r.get("no_power_wells") or [])
     for w, xs in _group(r.get("shutdowns", []), lambda x: x["well"]).items():
-        f = tg([y["start"] for y in xs] + [y["end"] for y in xs if y["end"]])
-        vib = any(x["method"] == "vibration + PIP" for x in xs)
-        sdrows.append((w, "from vibration + PIP (no power data)" if vib else "", [
-            (f"⏹ already stopped at {f(x['start'])} → " if x.get("from_start") else f"⏹ {f(x['start'])} → ")
-            + ("still stopped" if x["ongoing"] else f"▶️ {f(x['end'])}")
-            + f" ({x['hours']:.1f} h)" + (f" — {x['reason']}" if x["reason"] and not vib else "")
-            for x in xs], isnew("shutdowns", xs)))
+        times = [y["start"] for y in xs] + [y["end"] for y in xs if y["end"]] + [y.get("data_end") for y in xs] + \
+            [a["start"] for y in xs for a in y.get("attempts", [])]
+        f = tg([x for x in times if x])
+        keys = [(x, key_of("shutdowns", x)) for x in xs] + \
+            [(a, key_of("attempts", {"well": w, **a})) for x in xs for a in x.get("attempts", [])]
+        n_new = sum(k in new for _, k in keys)
+        mark = lambda k: f" {NEW}" if k in new and n_new < len(keys) else ""  # noqa: E731  (which line is new)
+        summary = []
+        tried = [x for x in xs if len(x.get("attempts", [])) >= 2]
+        if tried:
+            x = tried[-1]
+            n = len(x["attempts"])
+            summary.append(f"🔁 {n} restart attempts, all failed" if x["ongoing"]
+                           else f"🔁 {n} failed restart attempts before it restarted")
+        if w in freq:
+            summary.append(f"⚠️ frequent trips ({freq[w]})")
+        if w in suspect:
+            summary.append("⚠️ power data suspect (it did not show a stop)")
+        if w in no_power_wells or (xs and all(x["method"] == "vibration + PIP" for x in xs) and w not in suspect):
+            summary.append("from vibration + PIP (no power data)")
+        details = []
+        for x in xs:
+            line = (f"⏹ already stopped at {f(x['start'])} → " if x.get("from_start") else f"⏹ {f(x['start'])} → ")
+            if x["ongoing"]:
+                line += "still stopped" + (f" (data ends {f(x['data_end'])})" if x.get("data_end") else "")
+            else:
+                line += f"▶️ {f(x['end'])}"
+            line += f" ({x['hours']:.1f} h)"
+            reason = x["reason"] if x["reason"] and not x["reason"].startswith("vibration ≈ 0") else ""
+            line += f" — {reason}" if reason else " — no reason logged — " + (
+                "seen from vibration + PIP" if x["method"] == "vibration + PIP" else "from power data")
+            if x.get("power_missed"):
+                line += " — power data did not show it"
+            if x.get("short_run_min"):
+                line += f" · ⚠️ short run ({x['short_run_min']} min)"
+            if x.get("backspin"):
+                line += f" · ↩️ backspin seen {f(x['backspin'])}"
+            if x.get("abnormal"):
+                line += f" · ⚠️ abnormal restart: {x['abnormal']}"
+            details.append(line + mark(key_of("shutdowns", x)))
+            for a in x.get("attempts", []):
+                src = {"vibration + PIP": "seen from vibration + PIP", "power data": "seen from power data"}.get(
+                    a["source"], "")
+                if not a["end"]:
+                    txt = f"⚠️ restart attempt {f(a['start'])} → still running at data end ({a['minutes']} min)"
+                elif a["source"] == "shutdown reason":
+                    txt = f"⚠️ restart attempt {f(a['start'])} → tripped"
+                else:
+                    txt = f"⚠️ restart attempt {f(a['start'])} → {a['how']} {f(a['end'])} ({a['minutes']} min)"
+                txt += f" — {a['reason'] or src}" if (a["reason"] or src) else ""
+                details.append("   " + txt + mark(key_of("attempts", {"well": w, **a})))
+        sdrows.append((w, " · ".join(summary), details, n_new > 0))
     S.append(("🔁", "Shutdowns (stop → restart)", sdrows))
     S.append(("📡", "No data at all (comms lost?)", [
         (x["well"], (f"last value {t(x['last_seen'])} ({x['hours']:g} h ago)" if x["last_seen"]
@@ -277,13 +326,39 @@ def to_xlsx(r, path):
     ws.freeze_panes = "A5"
 
     wsd = wb.create_sheet("Shutdowns", 1)
-    wsd.append(["Well", "Start", "End", "Hours", "Reason", "Method", "Ongoing"])
+    new = set(r.get("new_keys") or [])
+    wsd.append(["Well", "Type", "Start", "End", "Duration", "Reason", "Method", "Notes", "Ongoing", "New"])
     for c in wsd[1]:
         c.fill, c.font = head, bold
+    freq, suspect = r.get("frequent_trips") or {}, set(r.get("power_suspect") or [])
     for x in r.get("shutdowns", []):
-        wsd.append([x["well"], x["start"], x["end"] or "still stopped", x["hours"], x["reason"], x["method"],
-                    "Yes" if x["ongoing"] else ""])
-    for col, w in zip("ABCDEFG", [18, 18, 18, 8, 44, 18, 9]):
+        att = x.get("attempts", [])
+        notes = []
+        if x["ongoing"] and x.get("data_end"):
+            notes.append(f"data ends {x['data_end']}")
+        if x.get("long"):
+            notes.append("⏰ long shutdown")
+        if len(att) >= 2:
+            notes.append(f"{len(att)} restart attempts" + (", all failed" if x["ongoing"] else ""))
+        if x.get("short_run_min"):
+            notes.append(f"short run ({x['short_run_min']} min)")
+        if x.get("backspin"):
+            notes.append(f"backspin seen {x['backspin']}")
+        if x.get("abnormal"):
+            notes.append(f"abnormal restart: {x['abnormal']}")
+        if x.get("power_missed"):
+            notes.append("power data did not show it")
+        if x["well"] in freq:
+            notes.append(f"frequent trips ({freq[x['well']]})")
+        reason = x["reason"] if x["reason"] and not x["reason"].startswith("vibration ≈ 0") else ""
+        wsd.append([x["well"], "Shutdown", x["start"], x["end"] or "still stopped", f"{x['hours']:.1f} h",
+                    reason or "no reason logged", x["method"], "; ".join(notes), "Yes" if x["ongoing"] else "",
+                    "NEW" if key_of("shutdowns", x) in new else ""])
+        for a in att:
+            wsd.append([x["well"], "Restart attempt", a["start"], a["end"] or "still running at data end",
+                        f"{a['minutes']} min", a["reason"] or "", a["source"], a["how"], "",
+                        "NEW" if key_of("attempts", {"well": x["well"], **a}) in new else ""])
+    for col, w in zip("ABCDEFGHIJ", [18, 16, 17, 17, 10, 34, 17, 60, 9, 6]):
         wsd.column_dimensions[col].width = w
     wsd.freeze_panes = "A2"
 
