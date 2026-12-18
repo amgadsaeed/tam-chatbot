@@ -67,7 +67,6 @@ def sections(r):
     S.append(("🛑", "Stopped now", [(x["well"], (x["reason"] or "reason not shown")
                                      + (f", since {t(x['since'])}" if x["since"] else ""), [],
                                      isnew("stopped", [x])) for x in r["stopped"]]))
-    ev = _group(r["events"], lambda x: x["well"])
     def tg(times):
         """Time formatter for one list: dates on every line if any line is not from the report's day."""
         days = {d.date() for d in map(_dt, times) if d}
@@ -75,13 +74,24 @@ def sections(r):
             return nice
         return t
 
-    S.append(("🔁", "Stops / starts", [
-        (w, "", [f"{'▶️ Started' if x['event'] == 'Started' else '⏹ Stopped'}  {tg([y['time'] for y in xs])(x['time'])}"
-                 for x in xs], isnew("events", xs)) for w, xs in ev.items()]))
+    sdrows = []
+    for w, xs in _group(r.get("shutdowns", []), lambda x: x["well"]).items():
+        f = tg([y["start"] for y in xs] + [y["end"] for y in xs if y["end"]])
+        vib = any(x["method"] == "vibration + PIP" for x in xs)
+        sdrows.append((w, "from vibration + PIP (no power data)" if vib else "", [
+            (f"⏹ already stopped at {f(x['start'])} → " if x.get("from_start") else f"⏹ {f(x['start'])} → ")
+            + ("still stopped" if x["ongoing"] else f"▶️ {f(x['end'])}")
+            + f" ({x['hours']:.1f} h)" + (f" — {x['reason']}" if x["reason"] and not vib else "")
+            for x in xs], isnew("shutdowns", xs)))
+    S.append(("🔁", "Shutdowns (stop → restart)", sdrows))
     S.append(("📡", "No data at all (comms lost?)", [
         (x["well"], (f"last value {t(x['last_seen'])} ({x['hours']:g} h ago)" if x["last_seen"]
                      else "no readings in the export window"), [], isnew("comms_lost", [x]))
         for x in r["comms_lost"]]))
+    gaps = _group(r.get("outages", []), lambda x: x["well"])
+    S.append(("📶", "Data gaps (data came back)", [
+        (w, "", [f"{tg([y['start'] for y in xs])(x['start'])} → {tg([y['start'] for y in xs])(x['end'])} "
+                 f"({x['hours']:g} h)" for x in xs], isnew("outages", xs)) for w, xs in gaps.items()]))
     lost = _group(r["lost"], lambda x: x["well"])
     S.append(("❓", "Readings lost", [
         (w, "", [f"{x['tag']}: last value {t(x['last_seen'])}" for x in xs], isnew("lost", xs))
@@ -106,7 +116,8 @@ def sections(r):
     S.append(("🧊", "Frozen readings (same value for a long time)", frows))
 
     # sudden changes: hide what a stop/start already explains, and Output Amps when Motor Amps is shown
-    stop_wells = {x["well"] for x in r["stopped"]} | {x["well"] for x in r["events"]}
+    stop_wells = ({x["well"] for x in r["stopped"]} | {x["well"] for x in r["events"]}
+                  | {x["well"] for x in r.get("shutdowns", [])})
     no_power = set(r.get("no_power_wells", []))
     guess = {w["well"]: w.get("guess", "") for w in r["wells"]}
     crows, nprows = [], []
@@ -121,6 +132,9 @@ def sections(r):
     nprows = [(w, guess.get(w, ""), d, n) for w, _, d, n in nprows]
     S.append(("🔌", "Changes on wells without power data (no Hz / amps in the export)", nprows))
     S.append(("⚡", "Sudden changes", crows))
+    tr = _group(r.get("trends", []), lambda x: x["well"])
+    S.append(("📊", "Trend alerts (dashboard rules)", [
+        (w, "", [f"{x['kind']}: {x['detail']}" for x in xs], isnew("trends", xs)) for w, xs in tr.items()]))
     sd = _group(r["sd"], lambda x: x[0])
     S.append(("📋", "Shutdown reason changes", [
         (w, "", [f"{tg([y[2] for y in xs])(x[2])}  {str(x[3]).lstrip(chr(39))}" for x in xs], isnew("sd", xs))
@@ -134,6 +148,8 @@ def sections(r):
     S.append(("↕️", "PIP and vibration start/stop changes", [
         (x[0], f"{x[1]} — {str(x[2]).split(' (')[0]}", [f"PIP {x[3]}", f"Vibration {x[4]}"],
          isnew("pipvib", [x])) for x in r["pipvib"]]))
+    S.append(("ℹ️", "Cannot judge shutdowns (no power data and the vibration gauge never shows running)",
+              [(w, "", [], False) for w in r.get("unjudged", [])]))
     return [s for s in S if s[2]]
 
 
@@ -260,7 +276,18 @@ def to_xlsx(r, path):
         row[2].alignment = Alignment(wrap_text=True, vertical="top")
     ws.freeze_panes = "A5"
 
-    ws2 = wb.create_sheet("All wells", 1)
+    wsd = wb.create_sheet("Shutdowns", 1)
+    wsd.append(["Well", "Start", "End", "Hours", "Reason", "Method", "Ongoing"])
+    for c in wsd[1]:
+        c.fill, c.font = head, bold
+    for x in r.get("shutdowns", []):
+        wsd.append([x["well"], x["start"], x["end"] or "still stopped", x["hours"], x["reason"], x["method"],
+                    "Yes" if x["ongoing"] else ""])
+    for col, w in zip("ABCDEFG", [18, 18, 18, 8, 44, 18, 9]):
+        wsd.column_dimensions[col].width = w
+    wsd.freeze_panes = "A2"
+
+    ws2 = wb.create_sheet("All wells", 2)
     ws2.append(["Well", "Status", "Latest values"])
     for c in ws2[1]:
         c.fill, c.font = head, bold
