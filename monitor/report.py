@@ -19,14 +19,27 @@ TG_LIMIT = 3800
 NEW = "🆕"
 
 
+def _dt(t):
+    try:
+        return datetime.fromisoformat(str(t).replace(" ", "T")[:19])
+    except ValueError:
+        return None
+
+
 def nice(t):
     """'2026-12-18 10:27' / '2026-12-18T10:27:39' -> '18 Dec 10:27'."""
     if not t:
         return ""
-    try:
-        return datetime.fromisoformat(str(t).replace(" ", "T")[:19]).strftime("%d %b %H:%M")
-    except ValueError:
-        return str(t)
+    d = _dt(t)
+    return d.strftime("%d %b %H:%M") if d else str(t)
+
+
+def _short(t, ref):
+    """Time only when it is on the report's day, otherwise '17 Dec 23:25'."""
+    d = _dt(t)
+    if not d:
+        return str(t or "")
+    return d.strftime("%H:%M") if ref and d.date() == ref.date() else d.strftime("%d %b %H:%M")
 
 
 def _group(items, keyf):
@@ -36,54 +49,91 @@ def _group(items, keyf):
     return out
 
 
+POWER_TAGS = {"Hz", "Motor Amps", "Output Amps"}
+ALL_GAUGES = {"PIP", "Pd", "Motor Temp", "Intake Temp", "Vib X", "Vib Y"}
+
+
 def sections(r):
-    """[(emoji, title, [(well, text, is_new)])] — most important first. Shared by all outputs."""
+    """[(emoji, title, [(well, summary, [detail lines], is_new)])] — most important first."""
     new = set(r.get("new_keys") or [])
+    ref = _dt(r.get("generated"))
+    t = lambda x: _short(x, ref)  # noqa: E731
     S = []
 
     def isnew(sec, items):
         return any(key_of(sec, x) in new for x in items)
 
-    S.append(("❌", "Missing from export", [(w, "not in the downloaded file", key_of("missing", w) in new)
-                                             for w in r["missing_wells"]]))
+    S.append(("❌", "Missing from export", [(w, "", [], key_of("missing", w) in new) for w in r["missing_wells"]]))
     S.append(("🛑", "Stopped now", [(x["well"], (x["reason"] or "reason not shown")
-                                     + (f" (since {nice(x['since'])})" if x["since"] else ""),
+                                     + (f", since {t(x['since'])}" if x["since"] else ""), [],
                                      isnew("stopped", [x])) for x in r["stopped"]]))
     ev = _group(r["events"], lambda x: x["well"])
-    S.append(("🔁", "Stops / starts in the window",
-              [(w, ", ".join(f"{x['event']} {nice(x['time'])}" for x in xs), isnew("events", xs))
-               for w, xs in ev.items()]))
-    S.append(("📡", "No data at all (comms lost?)",
-              [(x["well"], (f"last value {nice(x['last_seen'])} ({x['hours']:g} h ago)" if x["last_seen"]
-                            else "no readings at all in the export window"), isnew("comms_lost", [x]))
-               for x in r["comms_lost"]]))
+    def tg(times):
+        """Time formatter for one list: dates on every line if any line is not from the report's day."""
+        days = {d.date() for d in map(_dt, times) if d}
+        if ref and days and days != {ref.date()}:
+            return nice
+        return t
+
+    S.append(("🔁", "Stops / starts", [
+        (w, "", [f"{'▶️ Started' if x['event'] == 'Started' else '⏹ Stopped'}  {tg([y['time'] for y in xs])(x['time'])}"
+                 for x in xs], isnew("events", xs)) for w, xs in ev.items()]))
+    S.append(("📡", "No data at all (comms lost?)", [
+        (x["well"], (f"last value {t(x['last_seen'])} ({x['hours']:g} h ago)" if x["last_seen"]
+                     else "no readings in the export window"), [], isnew("comms_lost", [x]))
+        for x in r["comms_lost"]]))
     lost = _group(r["lost"], lambda x: x["well"])
-    S.append(("❓", "Readings lost",
-              [(w, ", ".join(f"{x['tag']} (last {nice(x['last_seen'])})" for x in xs), isnew("lost", xs))
-               for w, xs in lost.items()]))
+    S.append(("❓", "Readings lost", [
+        (w, "", [f"{x['tag']}: last value {t(x['last_seen'])}" for x in xs], isnew("lost", xs))
+        for w, xs in lost.items()]))
     zero = _group(r["zero"], lambda x: x["well"])
-    S.append(("0️⃣", "Gauges reading 0 on a running well",
-              [(w, ", ".join(x["tag"] for x in xs) + (" — whole window" if all(x["whole_window"] for x in xs)
-                                                      else f" — since {nice(min(x['since'] for x in xs))}"),
-                isnew("zero", xs)) for w, xs in zero.items()]))
-    chg = _group(r["changes"], lambda x: x["well"])
-    S.append(("⚡", "Sudden changes",
-              [(w, "; ".join(f"{x['tag']} {x['before']} → {x['after']} {x['unit']} ({x['delta']}) {nice(x['time'])}"
-                             for x in sorted(xs, key=lambda x: x["time"])), isnew("changes", xs))
-               for w, xs in chg.items()]))
+    zrows = []
+    zero = dict(sorted(zero.items(), key=lambda kv: all(x["whole_window"] for x in kv[1])))  # recent first
+    for w, xs in zero.items():
+        tags = {x["tag"] for x in xs}
+        what = "all downhole gauges" if tags >= ALL_GAUGES else ", ".join(x["tag"] for x in xs)
+        when = ("whole period" if all(x["whole_window"] for x in xs)
+                else f"🔸 started {t(min(x['since'] for x in xs if not x['whole_window']))}")
+        zrows.append((w, f"{what} — {when}", [], isnew("zero", xs)))
+    S.append(("0️⃣", "Gauges reading 0 (running or no-power wells)", zrows))
+    frz = _group(r.get("frozen", []), lambda x: x["well"])
+    frows = []
+    for w, xs in sorted(frz.items(), key=lambda kv: all(x["whole_window"] for x in kv[1])):   # recent first
+        frows.append((w, "", [f"{x['tag']} stuck at {x['value']} {x['unit']}"
+                              + (" (sensor fault value)" if x.get("fault") else "") + " — "
+                              + ("whole period" if x["whole_window"] else f"🔸 since {t(x['since'])} ({x['hours']:g} h)")
+                              for x in xs], isnew("frozen", xs)))
+    S.append(("🧊", "Frozen readings (same value for a long time)", frows))
+
+    # sudden changes: hide what a stop/start already explains, and Output Amps when Motor Amps is shown
+    stop_wells = {x["well"] for x in r["stopped"]} | {x["well"] for x in r["events"]}
+    no_power = set(r.get("no_power_wells", []))
+    guess = {w["well"]: w.get("guess", "") for w in r["wells"]}
+    crows, nprows = [], []
+    for w, xs in _group(r["changes"], lambda x: x["well"]).items():
+        tags = {x["tag"] for x in xs}
+        keep = [x for x in xs if not (w in stop_wells and x["tag"] in POWER_TAGS)
+                and not (x["tag"] == "Output Amps" and "Motor Amps" in tags)]
+        if keep:
+            f = tg([x["time"] for x in keep])
+            (nprows if w in no_power else crows).append((w, "", [f"{x['tag']} {x['before']} → {x['after']} {x['unit']} ({x['delta']}) at {f(x['time'])}"
+                                  for x in sorted(keep, key=lambda x: x["time"])], isnew("changes", keep)))
+    nprows = [(w, guess.get(w, ""), d, n) for w, _, d, n in nprows]
+    S.append(("🔌", "Changes on wells without power data (no Hz / amps in the export)", nprows))
+    S.append(("⚡", "Sudden changes", crows))
     sd = _group(r["sd"], lambda x: x[0])
-    S.append(("📋", "Shutdown reason changes",
-              [(w, " › ".join(f"{str(x[3]).lstrip(chr(39))} {nice(x[2])}" for x in xs), isnew("sd", xs))
-               for w, xs in sd.items()]))
+    S.append(("📋", "Shutdown reason changes", [
+        (w, "", [f"{tg([y[2] for y in xs])(x[2])}  {str(x[3]).lstrip(chr(39))}" for x in xs], isnew("sd", xs))
+        for w, xs in sd.items()]))
     dt = _group(r["dt"], lambda x: x[0])
-    S.append(("⏱", "Downtime indicator changes",
-              [(w, " › ".join(f"{x[3]:g} {nice(x[2])}" for x in xs), isnew("dt", xs)) for w, xs in dt.items()]))
-    S.append(("📈", "Sensor events (PIP / motor temp / vibration together)",
-              [(x[0], f"{nice(x[1])}–{nice(x[2])[-5:]}: PIP {x[3]}; Tm {x[4]}; Vib {x[5]}", isnew("sensor", [x]))
-               for x in r["sensor"]]))
-    S.append(("↕️", "PIP and vibration start/stop changes",
-              [(x[0], f"{x[1]} {str(x[2]).split(' (')[0]}; PIP {x[3]}; Vib {x[4]}", isnew("pipvib", [x]))
-               for x in r["pipvib"]]))
+    S.append(("⏱", "Downtime indicator changes", [
+        (w, "", [f"{tg([y[2] for y in xs])(x[2])}  {x[3]:g}" for x in xs], isnew("dt", xs)) for w, xs in dt.items()]))
+    S.append(("📈", "Sensor events (PIP + motor temp + vibration together)", [
+        (x[0], f"{t(x[1])} – {t(x[2])}", [f"PIP {x[3]}", f"Motor temp {x[4]}", f"Vibration {x[5]}"],
+         isnew("sensor", [x])) for x in r["sensor"]]))
+    S.append(("↕️", "PIP and vibration start/stop changes", [
+        (x[0], f"{x[1]} — {str(x[2]).split(' (')[0]}", [f"PIP {x[3]}", f"Vibration {x[4]}"],
+         isnew("pipvib", [x])) for x in r["pipvib"]]))
     return [s for s in S if s[2]]
 
 
@@ -94,35 +144,62 @@ def _header(r):
 
 def _counts(r):
     n_new = len(r.get("new_keys") or [])
-    flagged = {x for _, _, items in sections(r) for x, _, _ in items}
+    flagged = {it[0] for _, _, items in sections(r) for it in items}
     return n_new, len(flagged), len(r["wells"])
 
 
+def _flat(summary, details):
+    return "; ".join([x for x in [summary] + list(details) if x])
+
+
 def to_telegram(r):
+    """The full Telegram summary (HTML). Use split_message() to send it in parts of <= 3800 chars."""
+    e = html.escape
     title, win = _header(r)
     n_new, n_flag, n_all = _counts(r)
     secs = sections(r)
-    lines = [f"<b>🛢 {html.escape(title)}</b>", html.escape(win)]
+    head = [f"<b>🛢 {e(title)}</b>", e(win)]
     if not secs:
-        lines.append(f"✅ No issues found on {n_all} wells.")
-        return "\n".join(lines)
-    lines.append(f"{NEW} {n_new} new item(s) since last report" if n_new else "No new items since last report")
-    budget = TG_LIMIT - 200
+        head.append(f"✅ No issues found on {n_all} wells.")
+        return "\n".join(head)
+    head.append((f"{NEW} {n_new} new since the last report" if n_new else "Nothing new since the last report")
+                + f" · {n_flag} of {n_all} wells flagged")
+    blocks = ["\n".join(head)]
     for emoji, name, items in secs:
-        block = [f"\n<b>{emoji} {html.escape(name)} ({len(items)})</b>"]
-        for i, (well, text, isnew) in enumerate(items):
-            line = f"{NEW + ' ' if isnew else ''}<b>{html.escape(well)}</b>: {html.escape(text)}"
-            if sum(len(x) + 1 for x in lines + block) + len(line) > budget:
-                block.append(f"… +{len(items) - i} more (see email)")
-                break
-            block.append(line)
-        if sum(len(x) + 1 for x in lines + block) > budget:
-            lines.append("\n… more sections in the email")
-            break
-        lines += block
-    lines.append(f"\n✅ {max(n_all - n_flag, 0)} of {n_all} wells with nothing to flag.")
-    out = "\n".join(lines)
-    return out[:TG_LIMIT]
+        lines = [f"<b>{emoji} {e(name)} ({len(items)})</b>"]
+        if name == "Missing from export":
+            lines.append(", ".join(f"<b>{e(w)}</b>{' ' + NEW if n else ''}" for w, _, _, n in items))
+        else:
+            for well, summary, details, isnew in items:
+                lines.append(f"• <b>{e(well)}</b>{' ' + NEW if isnew else ''}" + (f" — {e(summary)}" if summary else ""))
+                lines += [f"      {e(d)}" for d in details]
+        blocks.append("\n".join(lines))
+    blocks.append(f"✅ {max(n_all - n_flag, 0)} of {n_all} wells with nothing to flag.")
+    return "\n\n".join(blocks)
+
+
+def split_message(text, limit=TG_LIMIT):
+    """Split at blank lines (between sections), then at line ends, so every part fits one Telegram message."""
+    parts, cur = [], ""
+    for block in text.split("\n\n"):
+        pieces = [block]
+        if len(block) > limit:
+            pieces, buf = [], ""
+            for line in block.split("\n"):
+                if buf and len(buf) + len(line) + 1 > limit:
+                    pieces.append(buf)
+                    buf = ""
+                buf = f"{buf}\n{line}" if buf else line[:limit]
+            if buf:
+                pieces.append(buf)
+        for piece in pieces:
+            if cur and len(cur) + len(piece) + 2 > limit:
+                parts.append(cur)
+                cur = ""
+            cur = f"{cur}\n\n{piece}" if cur else piece
+    if cur:
+        parts.append(cur)
+    return parts
 
 
 def to_html(r):
@@ -141,8 +218,9 @@ def to_html(r):
         parts.append("<p>✅ No issues found.</p>")
     for emoji, name, items in secs:
         parts.append(f"<h2>{emoji} {e(name)} ({len(items)})</h2><table><tr><th>Well</th><th>Detail</th><th></th></tr>")
-        for well, text, isnew in items:
-            parts.append(f"<tr><td><b>{e(well)}</b></td><td>{e(text)}</td>"
+        for well, summary, details, isnew in items:
+            text = "<br>".join(e(x) for x in [summary] + list(details) if x)
+            parts.append(f"<tr><td><b>{e(well)}</b></td><td>{text}</td>"
                          f"<td class='new'>{'NEW' if isnew else ''}</td></tr>")
         parts.append("</table>")
     parts.append("<h2>All wells</h2><table><tr><th>Well</th><th>Status</th><th>Latest values</th></tr>")
@@ -172,8 +250,8 @@ def to_xlsx(r, path):
         c.fill, c.font = head, bold
     secs = sections(r)
     for emoji, name, items in secs:
-        for well, text, isnew in items:
-            ws.append([name, well, text, "NEW" if isnew else ""])
+        for well, summary, details, isnew in items:
+            ws.append([name, well, _flat(summary, details), "NEW" if isnew else ""])
     if not secs:
         ws.append(["No issues found", "", "", ""])
     for col, w in zip("ABCD", [34, 18, 90, 6]):

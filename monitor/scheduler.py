@@ -127,7 +127,8 @@ async def run_once(bot, reason="scheduled"):
                 text = "⚠️ " + html.escape(" ".join(warns)) + "\n\n" + text
             xlsx = await asyncio.to_thread(
                 report.to_xlsx, r, os.path.join(work, f"Khalda_ESP_report_{started:%Y%m%d_%H%M}.xlsx"))
-            await bot.send_message(CHAT_ID, text, parse_mode="HTML")
+            for part in report.split_message(text):
+                await bot.send_message(CHAT_ID, part, parse_mode="HTML")
             with open(xlsx, "rb") as f:
                 await bot.send_document(CHAT_ID, f, filename=os.path.basename(xlsx))
 
@@ -318,7 +319,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         view = "settings"; note = f"{parts[2].title()} limits saved"
     elif parts[1] == "last":
         await q.answer()
-        await q.message.reply_text(st.get("last_report_text") or "No report yet.", parse_mode="HTML")
+        for part in report.split_message(st.get("last_report_text") or "No report yet."):
+            await q.message.reply_text(part, parse_mode="HTML")
         return
     state.save(st)
     try:

@@ -51,7 +51,12 @@ DEFAULT_LIMITS = {
     "silent_min": 45,     # a reading is "lost" after this many minutes without a value...
     "silent_x_interval": 6,  # ...or 6x its normal logging interval, whichever is longer
     "zero_min": 5,        # a gauge reading exactly 0 (2+ readings, this many minutes) on a running well
+    "frozen_min": 60,     # same exact value for this long (5+ readings) = frozen reading
+    "frozen_temp_min": 480,  # intake temperature changes slowly: needs 8 h
 }
+FROZEN_TAGS = ["PIP", "Pd", "Motor Temp", "Intake Temp", "Vib X", "Vib Y", "Motor Amps", "Output Amps"]
+POWER = ("Hz", "Motor Amps", "Output Amps")
+FAULT_TEMP_F = 14.0   # -10 °C: the value gauges report when the temperature sensor has failed
 _LIMIT_KEY = {"Motor Amps": "amps_pct", "Output Amps": "amps_pct", "Hz": "hz", "PIP": "pip", "Pd": "pd",
               "Motor Temp": "temp", "Intake Temp": "temp", "Vib X": "vib", "Vib Y": "vib"}
 
@@ -143,7 +148,7 @@ def _changes(well, tag, s, limits):
 
 
 def _analyze_well(well, df, ts, now, limits):
-    out = {"lost": [], "comms": None, "zero": [], "stopped": None, "events": [], "changes": []}
+    out = {"lost": [], "comms": None, "zero": [], "frozen": [], "stopped": None, "events": [], "changes": []}
     now = pd.Timestamp(now)
     series = {tag: _series(df, ts, _col(df, pre)) for tag, pre in LIVE_TAGS.items()}
     have = {t: s for t, s in series.items() if len(s)}
@@ -156,7 +161,8 @@ def _analyze_well(well, df, ts, now, limits):
     if len(motor):
         lv = motor.iloc[-1].lower()
         running = True if "run" in lv else False if "stop" in lv else None
-    drive = [t for t in ("Hz", "Motor Amps", "Output Amps") if t in have]
+    drive = [t for t in POWER if t in have]
+    no_power = not drive
     if running is None and drive:
         running = any(have[t].iloc[-1] > 1 for t in drive)
     elif running and drive and all(have[t].iloc[-1] <= 1 for t in drive):
@@ -198,8 +204,8 @@ def _analyze_well(well, df, ts, now, limits):
         out["lost"] = [{"well": well, "tag": t, "last_seen": _t(lt),
                         "hours": round((now - lt).total_seconds() / 3600, 1)} for t, lt in silent]
 
-    # gauges stuck at exactly 0 on a running well
-    if running:
+    # gauges stuck at exactly 0 on a running well, or on a well whose power data is not in the export
+    if running or (running is None and no_power):
         for tag in GAUGE_TAGS:
             s = have.get(tag)
             if s is None or s.iloc[-1] != 0:
@@ -211,8 +217,29 @@ def _analyze_well(well, df, ts, now, limits):
                 out["zero"].append({"well": well, "tag": tag, "since": _t(since),
                                     "whole_window": bool(nz.empty)})
 
-    # sudden changes (skip tags that are silent or stuck at zero)
-    skip = {t for t, _ in silent} | {z["tag"] for z in out["zero"]}
+    # frozen readings: the exact same non-zero value for a long time (Hz is left out: fixed speed is normal)
+    silent_tags = {t for t, _ in silent}
+    zero_tags = {z["tag"] for z in out["zero"]}
+    for tag in FROZEN_TAGS:
+        s = have.get(tag)
+        if s is None or len(s) < 5 or tag in silent_tags or tag in zero_tags or s.iloc[-1] == 0:
+            continue
+        if running is False and tag in POWER:
+            continue
+        diff = s[s != s.iloc[-1]]
+        since = s.index[0] if diff.empty else s[s.index > diff.index[-1]].index[0]
+        n = int((s.index >= since).sum())
+        fault = tag in ("Motor Temp", "Intake Temp") and abs(float(s.iloc[-1]) - FAULT_TEMP_F) < 0.05
+        need = limits["frozen_temp_min"] if tag == "Intake Temp" and not fault else limits["frozen_min"]
+        span = s.index[-1] - since
+        if n >= 5 and span >= pd.Timedelta(minutes=need):
+            out["frozen"].append({"well": well, "tag": tag, "value": _fmt(float(s.iloc[-1]), tag),
+                                  "unit": UNITS[tag], "since": _t(since), "whole_window": bool(diff.empty),
+                                  "fault": fault,
+                                  "hours": round(span.total_seconds() / 3600, 1)})
+
+    # sudden changes (skip tags that are silent, stuck at zero or frozen)
+    skip = silent_tags | zero_tags | {f["tag"] for f in out["frozen"]}
     for tag, s in have.items():
         if tag in skip:
             continue
@@ -238,9 +265,21 @@ def _analyze_well(well, df, ts, now, limits):
     elif running:
         status = "Running"
     else:
-        status = "No drive data"
+        status = "No power data (Hz / amps)"
+    guess = ""
+    if no_power and running is None and not out["comms"]:
+        vib = [have[t] for t in ("Vib X", "Vib Y") if t in have]
+        if vib:
+            nowv = max(float(v.iloc[-1]) for v in vib)
+            before = max(float(v.max()) for v in vib)
+            if nowv < 0.05 and before > 0.1:
+                guess = "looks stopped (vibration ≈ 0)"
+            elif nowv >= 0.1:
+                guess = "looks running (vibration normal)"
+            elif before <= 0.05:
+                guess = "vibration ≈ 0 all period"
     out["line"] = {"well": well, "status": status, "values": ", ".join(parts),
-                   "running": running}
+                   "running": running, "no_power": no_power, "guess": guess}
     return out
 
 
@@ -267,7 +306,7 @@ def analyze(zip_path, expected_wells, prev, limits, now):
     missing = [w for w in expected if _norm(w) not in present]
 
     r = {"missing_wells": missing, "stopped": [], "events": [], "lost": [], "comms_lost": [], "zero": [],
-         "changes": [], "wells": [], "unreadable": []}
+         "frozen": [], "changes": [], "wells": [], "unreadable": [], "no_power_wells": []}
     lines = {}
     for well, f in sorted(by_well.items(), key=lambda kv: kv[0].upper()):
         df, ts = sds_common.read_table(f)
@@ -284,6 +323,9 @@ def analyze(zip_path, expected_wells, prev, limits, now):
         r["events"] += o["events"]
         r["lost"] += o["lost"]
         r["zero"] += o["zero"]
+        r["frozen"] += o["frozen"]
+        if o["line"]["no_power"] and o["line"]["running"] is None:
+            r["no_power_wells"].append(well)
         r["changes"] += o["changes"]
         lines[_norm(well)] = o["line"]
     for w in missing:
@@ -303,6 +345,7 @@ def analyze(zip_path, expected_wells, prev, limits, now):
     keys += [f"comms|{x['well']}|{x['last_seen']}" for x in r["comms_lost"]]
     keys += [f"lost|{x['well']}|{x['tag']}|{x['last_seen']}" for x in r["lost"]]
     keys += [f"zero|{x['well']}|{x['tag']}|{x['since']}" for x in r["zero"]]
+    keys += [f"frz|{x['well']}|{x['tag']}|{x['since']}" for x in r["frozen"]]
     keys += [f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}" for x in r["changes"]]
     keys += [f"sd|{x[0]}|{x[2]}|{x[3]}" for x in r["sd"]]
     keys += [f"dt|{x[0]}|{x[2]}" for x in r["dt"]]
@@ -324,6 +367,7 @@ def key_of(section, item):
         "comms_lost": lambda: f"comms|{x['well']}|{x['last_seen']}",
         "lost": lambda: f"lost|{x['well']}|{x['tag']}|{x['last_seen']}",
         "zero": lambda: f"zero|{x['well']}|{x['tag']}|{x['since']}",
+        "frozen": lambda: f"frz|{x['well']}|{x['tag']}|{x['since']}",
         "changes": lambda: f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}",
         "sd": lambda: f"sd|{x[0]}|{x[2]}|{x[3]}",
         "dt": lambda: f"dt|{x[0]}|{x[2]}",
