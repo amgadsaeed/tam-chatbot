@@ -44,6 +44,14 @@ jobs:
           restore-keys: |
             session-state-
 
+      - name: Restore Khalda monitor settings
+        uses: actions/cache/restore@v4
+        with:
+          path: monitor_state.json
+          key: monitor-state-${{ github.run_id }}
+          restore-keys: |
+            monitor-state-
+
       - name: Run Bot (for 5 hours 25 minutes)
         # Runs for 5h 25m (19500s), then exits cleanly so the next step can trigger a fresh run
         continue-on-error: true
@@ -51,8 +59,20 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           CREDENTIALS_JSON: ${{ secrets.CREDENTIALS_JSON }}
+          # Khalda auto-monitor (see docs/MONITOR_SETUP.md)
+          MONITOR_CHAT_ID: ${{ secrets.MONITOR_CHAT_ID }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          REPORT_TO: ${{ secrets.REPORT_TO }}
         run: |
-          timeout 19500s python bot.py || true
+          timeout 19500s python -u bot.py || true
+
+      - name: Save Khalda monitor settings
+        if: always() && hashFiles('monitor_state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: monitor_state.json
+          key: monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Trigger Next Run Immediately (Zero-Gap Handover)
         if: always()
