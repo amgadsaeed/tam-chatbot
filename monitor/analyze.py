@@ -1,0 +1,338 @@
+"""Analyse one ProductionLink company export zip (Facility Parameters, Raw, one Excel per well).
+
+analyze(zip_path, expected_wells, prev, limits, now) -> dict  (see README in docs/MONITOR_SETUP.md)
+
+Finds: wells missing from the export, stopped wells and motor stop/start events, readings that went
+silent (or a whole well that went silent), gauges stuck at 0 on running wells, sudden changes,
+plus the existing shift-sds tables (Last SD / downtime / sensor events / PIP-vibration changes).
+`now` and all timestamps are naive Cairo local time.
+"""
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+from datetime import datetime
+
+import pandas as pd
+
+_SDS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shiftsds")
+if _SDS not in sys.path:
+    sys.path.insert(0, _SDS)
+import common as sds_common  # noqa: E402
+import last_sd as sds_last_sd  # noqa: E402
+import sensor_events as sds_sensor  # noqa: E402
+
+# Live tags: display name -> column-name prefix (matched case-insensitively, before the [unit])
+LIVE_TAGS = {
+    "Motor Amps": "Pwr-Motor Amps Ph B",
+    "Output Amps": "Pwr-Output Amps Ph B",
+    "Hz": "Status-Hz",
+    "PIP": "Press-Pump Intake",
+    "Pd": "Press-Pump Discharge",
+    "Motor Temp": "Temp-Motor",
+    "Intake Temp": "Temp-Pump Intake",
+    "Vib X": "Vib-Pump X axis",
+    "Vib Y": "Vib-Pump Y axis",
+}
+UNITS = {"Motor Amps": "A", "Output Amps": "A", "Hz": "Hz", "PIP": "psi", "Pd": "psi",
+         "Motor Temp": "°F", "Intake Temp": "°F", "Vib X": "G", "Vib Y": "G"}
+GAUGE_TAGS = ["PIP", "Pd", "Motor Temp", "Intake Temp", "Vib X", "Vib Y"]
+
+DEFAULT_LIMITS = {
+    "amps_pct": 15.0,     # sudden change in amps, % of the value before
+    "hz": 2.0,
+    "pip": 100.0,
+    "pd": 150.0,
+    "temp": 10.0,         # motor and intake temperature, °F
+    "vib": 0.3,
+    "silent_min": 45,     # a reading is "lost" after this many minutes without a value...
+    "silent_x_interval": 6,  # ...or 6x its normal logging interval, whichever is longer
+    "zero_min": 5,        # a gauge reading exactly 0 (2+ readings, this many minutes) on a running well
+}
+_LIMIT_KEY = {"Motor Amps": "amps_pct", "Output Amps": "amps_pct", "Hz": "hz", "PIP": "pip", "Pd": "pd",
+              "Motor Temp": "temp", "Intake Temp": "temp", "Vib X": "vib", "Vib Y": "vib"}
+
+
+def _quiet(fn, *a):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*a)
+
+
+os.environ.setdefault("SDS_SINGLE_PROCESS", "1")   # no process pool inside the bot (fork safety)
+
+
+def _files(zip_path):
+    try:
+        return sds_common.collect_files(zip_path)
+    except SystemExit as e:                       # the shift-sds helpers exit on empty input
+        raise ValueError(f"The export has no readable well files ({e}).") from None
+
+
+def wells_in_zip(zip_path):
+    return [sds_common.well_name(f) for f in _files(zip_path)]
+
+
+def _norm(name):
+    n = " ".join(str(name).upper().split())
+    return re.sub(r"^(ESP|HPUMP|HPS)_", "", n)
+
+
+def _col(df, prefix):
+    p = prefix.lower()
+    return next((c for c in df.columns if c.lower().split("[")[0].strip() == p), None) or \
+        next((c for c in df.columns if c.lower().startswith(p)), None)
+
+
+def _series(df, ts, col):
+    if not col:
+        return pd.Series(dtype=float)
+    s = pd.Series(pd.to_numeric(df[col], errors="coerce").values, index=pd.DatetimeIndex(df[ts]))
+    s = s.dropna()
+    return s[~s.index.duplicated(keep="last")]
+
+
+def _text(df, ts, col):
+    if not col:
+        return pd.Series(dtype=object)
+    vals = [("" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()) for v in df[col]]
+    s = pd.Series(vals, index=pd.DatetimeIndex(df[ts]), dtype=object)
+    return s[(s != "") & (s.str.lower() != "nan")]
+
+
+def _fmt(v, tag):
+    if tag in ("Vib X", "Vib Y"):
+        return f"{v:.2f}"
+    return f"{v:.0f}" if abs(v) >= 100 else f"{v:.1f}"
+
+
+def _t(ts):
+    return pd.Timestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def _changes(well, tag, s, limits):
+    """Biggest sudden change of the latest episode: 30-min median vs the 2 h before (5-min steps)."""
+    if len(s) < 20:
+        return None
+    s5 = s.resample("5min").median().dropna()
+    if len(s5) < 12:
+        return None
+    s5 = s5.asfreq("5min")
+    after = s5.rolling(6, min_periods=3).median()
+    before = s5.shift(6).rolling(24, min_periods=6).median()
+    if tag in ("Motor Amps", "Output Amps"):
+        dev = (after - before) / before.where(before.abs() > 1) * 100
+    else:
+        dev = after - before
+    lim = limits[_LIMIT_KEY[tag]]
+    hit = dev[dev.abs() >= lim].dropna()
+    if hit.empty:
+        return None
+    # last episode: consecutive hits; take its largest deviation
+    gaps = hit.index.to_series().diff() > pd.Timedelta(minutes=15)
+    ep = hit[gaps.cumsum() == gaps.cumsum().iloc[-1]]
+    t = ep.abs().idxmax()
+    b, a = float(before[t]), float(after[t])
+    unit = "%" if tag in ("Motor Amps", "Output Amps") else UNITS[tag]
+    return {"well": well, "tag": tag, "time": _t(t - pd.Timedelta(minutes=25)),
+            "before": _fmt(b, tag), "after": _fmt(a, tag), "unit": UNITS[tag],
+            "delta": f"{float(ep[t]):+.0f}{unit}" if unit == "%" else f"{a - b:+.{2 if 'Vib' in tag else 0}f} {unit}",
+            "direction": "up" if a > b else "down"}
+
+
+def _analyze_well(well, df, ts, now, limits):
+    out = {"lost": [], "comms": None, "zero": [], "stopped": None, "events": [], "changes": []}
+    now = pd.Timestamp(now)
+    series = {tag: _series(df, ts, _col(df, pre)) for tag, pre in LIVE_TAGS.items()}
+    have = {t: s for t, s in series.items() if len(s)}
+    motor = _text(df, ts, _col(df, "Status-Motor"))
+    reason = _text(df, ts, _col(df, "Shutdown-Current SD Reason"))
+    last_sd = _text(df, ts, _col(df, "Shutdown-Last Shutdown Reason"))
+
+    # running state now
+    running = None
+    if len(motor):
+        lv = motor.iloc[-1].lower()
+        running = True if "run" in lv else False if "stop" in lv else None
+    drive = [t for t in ("Hz", "Motor Amps", "Output Amps") if t in have]
+    if running is None and drive:
+        running = any(have[t].iloc[-1] > 1 for t in drive)
+    elif running and drive and all(have[t].iloc[-1] <= 1 for t in drive):
+        running = False
+
+    # motor stop/start events in the window
+    if len(motor):
+        m = motor.str.lower().map(lambda v: "run" if "run" in v else "stop" if "stop" in v else None).dropna()
+        m = m[m != m.shift()]
+        for t, v in m.iloc[1:].items():
+            out["events"].append({"well": well, "time": _t(t), "event": "Started" if v == "run" else "Stopped"})
+
+    if running is False:
+        since = motor[motor.str.lower().str.contains("stop")]
+        since_t = None
+        if len(motor):
+            runs = motor.str.lower().str.contains("run")
+            last_run = runs[runs].index.max() if runs.any() else None
+            since_t = since[since.index > last_run].index.min() if last_run is not None else (since.index.min() if len(since) else None)
+        why = next((x.iloc[-1] for x in (reason, last_sd) if len(x) and x.iloc[-1].lower() not in ("normal", "no error")), "")
+        out["stopped"] = {"well": well, "since": _t(since_t) if since_t is not None and not pd.isna(since_t) else "",
+                          "reason": why}
+
+    # silent tags / whole-well comms loss
+    silent, last_seen = [], None
+    for tag, s in have.items():
+        lt = s.index[-1]
+        last_seen = lt if last_seen is None or lt > last_seen else last_seen
+        step = s.index.to_series().diff().median() if len(s) > 2 else pd.Timedelta(minutes=5)
+        gap = max(pd.Timedelta(minutes=limits["silent_min"]), step * limits["silent_x_interval"])
+        if now - lt > gap:
+            silent.append((tag, lt))
+    if not have:
+        out["comms"] = {"well": well, "last_seen": "", "hours": None}
+    elif len(silent) == len(have):
+        out["comms"] = {"well": well, "last_seen": _t(last_seen),
+                        "hours": round((now - last_seen).total_seconds() / 3600, 1)}
+    else:
+        out["lost"] = [{"well": well, "tag": t, "last_seen": _t(lt),
+                        "hours": round((now - lt).total_seconds() / 3600, 1)} for t, lt in silent]
+
+    # gauges stuck at exactly 0 on a running well
+    if running:
+        for tag in GAUGE_TAGS:
+            s = have.get(tag)
+            if s is None or s.iloc[-1] != 0:
+                continue
+            nz = s[s != 0]
+            since = s.index[0] if nz.empty else s[s.index > nz.index[-1]].index[0]
+            n_zero = int((s.index >= since).sum())
+            if nz.empty or (n_zero >= 2 and s.index[-1] - since >= pd.Timedelta(minutes=limits["zero_min"])):
+                out["zero"].append({"well": well, "tag": tag, "since": _t(since),
+                                    "whole_window": bool(nz.empty)})
+
+    # sudden changes (skip tags that are silent or stuck at zero)
+    skip = {t for t, _ in silent} | {z["tag"] for z in out["zero"]}
+    for tag, s in have.items():
+        if tag in skip:
+            continue
+        c = _changes(well, tag, s[s != 0] if tag in GAUGE_TAGS else s, limits)
+        if c:
+            out["changes"].append(c)
+
+    # one-line status
+    def last(tag):
+        s = have.get(tag)
+        return None if s is None or (now - s.index[-1]) > pd.Timedelta(hours=2) else float(s.iloc[-1])
+    parts = []
+    for tag in ("Hz", "Motor Amps", "PIP", "Pd", "Motor Temp", "Vib X"):
+        v = last(tag)
+        if v is not None:
+            parts.append(f"{_fmt(v, tag)} {UNITS[tag]}" if tag != "Vib X" else f"Vib {_fmt(v, tag)} G")
+    if out["comms"] and not out["comms"]["last_seen"]:
+        status = "No readings in the export window"
+    elif out["comms"]:
+        status = f"No data since {out['comms']['last_seen']}"
+    elif running is False:
+        status = "Stopped" + (f" — {out['stopped']['reason']}" if out["stopped"]["reason"] else "")
+    elif running:
+        status = "Running"
+    else:
+        status = "No drive data"
+    out["line"] = {"well": well, "status": status, "values": ", ".join(parts),
+                   "running": running}
+    return out
+
+
+def _shift_sds(zip_path):
+    tmp = tempfile.mkdtemp(prefix="sds_")
+    a, b = os.path.join(tmp, "sd.json"), os.path.join(tmp, "sens.json")
+    try:
+        _quiet(sds_last_sd.main, zip_path, a)
+        _quiet(sds_sensor.main, zip_path, b)
+    except SystemExit as e:
+        raise ValueError(f"Shift-SD analysis could not read the export ({e}).") from None
+    d, s = json.load(open(a)), json.load(open(b))
+    seen = {r[0] for r in d["sd"]} | {r[0] for r in d["dt"]} | {r[0] for r in s["rows"]}
+    return {"sd": d["sd"], "dt": d["dt"], "sensor": s["rows"],
+            "pipvib": [r for r in s["rows4"] if r[0] not in seen], "info": d["info"]}
+
+
+def analyze(zip_path, expected_wells, prev, limits, now):
+    limits = {**DEFAULT_LIMITS, **(limits or {})}
+    files = _files(zip_path)
+    by_well = {sds_common.well_name(f): f for f in files}
+    present = {_norm(w) for w in by_well}
+    expected = list(dict.fromkeys(expected_wells or []))
+    missing = [w for w in expected if _norm(w) not in present]
+
+    r = {"missing_wells": missing, "stopped": [], "events": [], "lost": [], "comms_lost": [], "zero": [],
+         "changes": [], "wells": [], "unreadable": []}
+    lines = {}
+    for well, f in sorted(by_well.items(), key=lambda kv: kv[0].upper()):
+        df, ts = sds_common.read_table(f)
+        if df is None or not len(df):
+            r["unreadable"].append(well)
+            r["comms_lost"].append({"well": well, "last_seen": "", "hours": None})
+            lines[_norm(well)] = {"well": well, "status": "File empty or unreadable", "values": "", "running": None}
+            continue
+        o = _analyze_well(well, df, ts, now, limits)
+        if o["stopped"]:
+            r["stopped"].append(o["stopped"])
+        if o["comms"]:
+            r["comms_lost"].append(o["comms"])
+        r["events"] += o["events"]
+        r["lost"] += o["lost"]
+        r["zero"] += o["zero"]
+        r["changes"] += o["changes"]
+        lines[_norm(well)] = o["line"]
+    for w in missing:
+        lines[_norm(w)] = {"well": w, "status": "MISSING from export", "values": "", "running": None}
+    order = expected + [w for w in by_well if _norm(w) not in {_norm(x) for x in expected}]
+    r["wells"] = [lines[_norm(w)] for w in order if _norm(w) in lines]
+
+    sds = _shift_sds(zip_path)
+    r.update({k: sds[k] for k in ("sd", "dt", "sensor", "pipvib")})
+    r["window"] = (sds["info"]["t_min"], sds["info"]["t_max"])
+    r["generated"] = pd.Timestamp(now).strftime("%Y-%m-%d %H:%M")
+
+    keys = []
+    keys += [f"missing|{w}" for w in missing]
+    keys += [f"stop|{x['well']}|{x['since']}" for x in r["stopped"]]
+    keys += [f"event|{x['well']}|{x['time']}|{x['event']}" for x in r["events"]]
+    keys += [f"comms|{x['well']}|{x['last_seen']}" for x in r["comms_lost"]]
+    keys += [f"lost|{x['well']}|{x['tag']}|{x['last_seen']}" for x in r["lost"]]
+    keys += [f"zero|{x['well']}|{x['tag']}|{x['since']}" for x in r["zero"]]
+    keys += [f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}" for x in r["changes"]]
+    keys += [f"sd|{x[0]}|{x[2]}|{x[3]}" for x in r["sd"]]
+    keys += [f"dt|{x[0]}|{x[2]}" for x in r["dt"]]
+    keys += [f"s3|{x[0]}|{x[1]}" for x in r["sensor"]]
+    keys += [f"s4|{x[0]}|{x[1]}" for x in r["pipvib"]]
+    prev_keys = set((prev or {}).get("keys") or [])
+    r["keys"] = keys
+    r["new_keys"] = [k for k in keys if k not in prev_keys]
+    return r
+
+
+def key_of(section, item):
+    """The NEW-marker key for one report item (must match the keys built in analyze)."""
+    x = item
+    return {
+        "missing": lambda: f"missing|{x}",
+        "stopped": lambda: f"stop|{x['well']}|{x['since']}",
+        "events": lambda: f"event|{x['well']}|{x['time']}|{x['event']}",
+        "comms_lost": lambda: f"comms|{x['well']}|{x['last_seen']}",
+        "lost": lambda: f"lost|{x['well']}|{x['tag']}|{x['last_seen']}",
+        "zero": lambda: f"zero|{x['well']}|{x['tag']}|{x['since']}",
+        "changes": lambda: f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}",
+        "sd": lambda: f"sd|{x[0]}|{x[2]}|{x[3]}",
+        "dt": lambda: f"dt|{x[0]}|{x[2]}",
+        "sensor": lambda: f"s3|{x[0]}|{x[1]}",
+        "pipvib": lambda: f"s4|{x[0]}|{x[1]}",
+    }[section]()
+
+
+if __name__ == "__main__":
+    z = sys.argv[1]
+    res = analyze(z, wells_in_zip(z), {}, DEFAULT_LIMITS, datetime.now())
+    print(json.dumps({k: v for k, v in res.items() if k not in ("keys", "new_keys", "wells")}, indent=1, default=str))

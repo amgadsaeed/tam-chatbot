@@ -184,6 +184,8 @@ USER_AGENT = (
 
 ai_client = genai.Client(api_key=GEMINI_KEY)
 
+BROWSER_LOCK = asyncio.Lock()   # one browser job at a time (well requests and the Khalda monitor)
+
 CHOICES = {}          # button-question id -> Future (resolved by a button press)
 TEXT_WAITERS = {}     # chat id -> (Future, compiled regex, delete the reply?)
 _req_counter = itertools.count(1)
@@ -3218,8 +3220,8 @@ async def run_edit_alarm_settings(bot, chat_id, well, param_name, page, notify, 
 @asynccontextmanager
 async def browser_page(debug_path):
     """A Chromium page (re-using the saved session, with downloads enabled). Saves the session on success
-    and an error screenshot on failure."""
-    async with async_playwright() as p:
+    and an error screenshot on failure. Only one browser runs at a time (BROWSER_LOCK)."""
+    async with BROWSER_LOCK, async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
             args=[
@@ -3235,6 +3237,7 @@ async def browser_page(debug_path):
             device_scale_factor=2,
             user_agent=USER_AGENT,
             accept_downloads=True,
+            timezone_id=CHART_TZ,
         )
         if os.path.exists(STATE_FILE):
             ctx_kwargs["storage_state"] = STATE_FILE
@@ -3580,6 +3583,12 @@ async def handle_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     well = update.message.text.strip()
     steps = [f"⏳ Processing well: {well}"]
     status = await update.message.reply_text("\n".join(steps))
+    if BROWSER_LOCK.locked():
+        steps.append("⏳ Another job (e.g. the Khalda export) is using the browser; yours starts when it finishes.")
+        try:
+            await status.edit_text("\n".join(steps))
+        except Exception:
+            pass
 
     async def notify(text):
         steps.append(text)
@@ -3662,7 +3671,16 @@ def start_health_server():
 if __name__ == "__main__":
     threading.Thread(target=start_health_server, daemon=True).start()
 
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).concurrent_updates(True).build()
+    import sys
+    from monitor import scheduler as khalda_monitor
+    khalda_monitor.setup(sys.modules[__name__])
+
+    async def _post_init(application):
+        application.create_task(khalda_monitor.loop(application))
+
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).concurrent_updates(True).post_init(_post_init).build()
+    for _h in khalda_monitor.monitor_handlers():
+        app.add_handler(_h)
     app.add_handler(CallbackQueryHandler(on_choice, pattern=r"^c\|"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_request))
     print("✅ Bot is online and running...")
