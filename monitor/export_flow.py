@@ -108,26 +108,45 @@ async def _click_step(B, page, sel, label, notify, timeout=40):
     return fr
 
 
-async def _set_dates(fr, start, end):
-    """Set the jqx date pickers (wall-clock Cairo time) and return what the inputs show."""
-    return await _js(fr, """([s, e]) => {
-        const mk = a => new Date(a[0], a[1] - 1, a[2], a[3], a[4], 0);
+async def _set_dates(page, fr, start, end):
+    """Set the jqx Start/End Time pickers (wall-clock Cairo time). Returns what the two boxes show.
+
+    1st choice: the jqx widget's own setDate. If that is not available or does not stick, type the value
+    into the box like a person would (click, select all, type MM/DD/YYYY HH:MM:SS, Tab)."""
+    vals = {"startTimePicker": start, "endTimePicker": end}
+    res = await _js(fr, """(vals) => {
         const out = {};
-        for (const [id, v] of [['startTimePicker', s], ['endTimePicker', e]]) {
-            let ok = false;
-            try { if (window.jQuery && jQuery('#' + id).jqxDateTimeInput) {
-                jQuery('#' + id).jqxDateTimeInput('setDate', mk(v)); ok = true; } } catch (x) {}
-            if (!ok) {
-                const inp = document.getElementById('input' + id);
-                const p = n => String(n).padStart(2, '0');
-                inp.value = `${p(v[1])}/${p(v[2])}/${v[0]} ${p(v[3])}:${p(v[4])}:00`;
-                inp.dispatchEvent(new Event('change', {bubbles: true}));
-            }
-            out[id] = (document.getElementById('input' + id) || {}).value || '';
+        for (const [id, v] of Object.entries(vals)) {
+            out[id] = {jqx: false, has: !!document.getElementById('input' + id)};
+            try {
+                if (window.jQuery && jQuery('#' + id).length && jQuery.fn.jqxDateTimeInput) {
+                    jQuery('#' + id).jqxDateTimeInput('setDate', new Date(v[0], v[1] - 1, v[2], v[3], v[4], 0));
+                    out[id].jqx = true;
+                }
+            } catch (x) { out[id].err = String(x); }
         }
         return out;
-    }""", [[start.year, start.month, start.day, start.hour, start.minute],
-           [end.year, end.month, end.day, end.hour, end.minute]])
+    }""", {k: [v.year, v.month, v.day, v.hour, v.minute] for k, v in vals.items()})
+    await asyncio.sleep(0.5)
+    shown = {}
+    for pid, v in vals.items():
+        want = v.strftime("%m/%d/%Y %H:%M")
+        box = await fr.query_selector(f"#input{pid}")
+        if not box:
+            raise ExportError(f"The {pid.replace('TimePicker', '')} time box was not found in the export window.")
+        cur = (await box.input_value()).strip()
+        if not cur.startswith(want):
+            await box.click()
+            await page.keyboard.press("Control+A")
+            await page.keyboard.type(v.strftime("%m/%d/%Y %H:%M:00"), delay=60)
+            await page.keyboard.press("Tab")
+            await asyncio.sleep(0.8)
+            cur = (await box.input_value()).strip()
+        if not cur.startswith(want):
+            raise ExportError(f"Could not set the {pid.replace('TimePicker', '')} time "
+                              f"(wanted {want}, box shows '{cur}'; widget: {res.get(pid)}).")
+        shown[pid] = cur
+    return shown
 
 
 async def _read_status_rows(fr):
@@ -198,16 +217,28 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
         await notify("ℹ️ Could not read the export list beforehand; matching the new file by time instead.")
 
 
-    dfr, radio = await B.find_in_frames(page, "#historyDataRadio", timeout=30)
+    # use the copy of the export window that is actually on screen (pages can hold hidden copies)
+    dfr, radio = await B.find_in_frames(page, "#historyDataRadio", timeout=30, need_size=True)
+    if not radio:
+        dfr, radio = await B.find_in_frames(page, "#historyDataRadio", timeout=5)
     if not radio:
         raise ExportError("The export window did not open (History Data option not found).")
     fr = dfr
+    await notify("👉 History Data")
     await radio.evaluate("e => { e.checked = true; e.click(); }")
-    await asyncio.sleep(2)
+    await asyncio.sleep(STEP_WAIT)
+    pfr, _ = await B.find_in_frames(page, "#inputstartTimePicker", timeout=20, need_size=True)
+    if not pfr:   # the date row did not appear: call the page's own function, then look again
+        await _js(fr, "() => { if (typeof showDateTimePicker === 'function') showDateTimePicker(); }")
+        await asyncio.sleep(2)
+        pfr, _ = await B.find_in_frames(page, "#inputstartTimePicker", timeout=10, need_size=True)
+    if not pfr:
+        raise ExportError("The Start/End Time boxes did not appear after choosing History Data.")
+    fr = pfr
 
     end = now_fn().replace(second=0, microsecond=0)
     start = end - timedelta(hours=window_h)
-    shown = await _set_dates(fr, start, end)
+    shown = await _set_dates(page, fr, start, end)
     await notify(f"🗓 Period: {shown.get('startTimePicker')} → {shown.get('endTimePicker')}")
     await _js(fr, "() => { const s = document.getElementById('dataTypeSelect'); if (s) { s.value = '0'; "
                   "s.dispatchEvent(new Event('change', {bubbles: true})); } }")

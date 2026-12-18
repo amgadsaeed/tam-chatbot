@@ -3260,6 +3260,11 @@ async def browser_page(debug_path):
                 await page.screenshot(path=debug_path)
             except Exception:
                 pass
+            try:   # keep the login even when a later step failed, so a retry does not log in again
+                if await logged_in(page):
+                    await ctx.storage_state(path=STATE_FILE)
+            except Exception:
+                pass
             raise
         finally:
             await browser.close()
@@ -3681,6 +3686,15 @@ if __name__ == "__main__":
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).concurrent_updates(True).post_init(_post_init).build()
     for _h in khalda_monitor.monitor_handlers():
         app.add_handler(_h)
+
+    async def _on_error(update, context):
+        from telegram.error import NetworkError, TimedOut
+        if isinstance(context.error, (NetworkError, TimedOut)):
+            print(f"⚠️ Telegram network hiccup (will retry on the next message): {context.error}")
+        else:
+            import traceback as _tb
+            print("".join(_tb.format_exception(context.error)))
+    app.add_error_handler(_on_error)
     app.add_handler(CallbackQueryHandler(on_choice, pattern=r"^c\|"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_request))
     print("✅ Bot is online and running...")
