@@ -105,7 +105,23 @@ Only your chat (MONITOR_CHAT_ID) can use these buttons.
 9. Your existing shift-SD tables: shutdown reason changes, downtime indicator changes, sensor events,
    PIP/vibration start-stop changes.
 
-Items that were not in the previous report are marked 🆕 (NEW in the email).
+10. **Long-standing gauge problems (whole period)** — gauges reading 0 or frozen for the whole period, and wells
+   whose shutdowns cannot be judged, grouped at the end with one line per well.
+
+The first line of the report counts each kind of finding (🛑 stopped · 🔁 with shutdowns · ⚠️ restart attempts · ...).
+Things a shutdown already explains are left out: the Hz / amps of a stopped well, sudden changes during a shutdown,
+and shutdown-reason rows of wells already listed under Shutdowns (they stay in the Last SD sheet).
+
+Items that were not in the previous report are marked 🆕 (NEW in the email). Problems that cover the whole period,
+and values carried over from before the period, keep the same label when the period moves, so they are only new once.
+
+In the Excel file, rows are colored: red = stopped / shutdowns / missing / no data, orange = readings lost, zeros,
+frozen, trend alerts, data gaps, restart attempts; yellow = sudden changes; green = restarted / running;
+grey = long-standing problems or no power data; NEW cells in bold red.
+
+Big exports: ProductionLink may show an "Export Notification" popup and build the file in the background
+(status Queued / Accepted). The bot presses OK and waits up to 30 minutes, showing one "Not ready yet" line that
+updates. To change the wait, set the `MONITOR_EXPORT_WAIT_MIN` environment variable in the workflow.
 
 ## When the login code is needed
 
