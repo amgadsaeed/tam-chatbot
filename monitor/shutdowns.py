@@ -502,6 +502,11 @@ def shutdown_events(well, df, ts, now, limits=None):
     return out
 
 
+def _series(d):
+    """Readings by time. Always a time index, even when empty (an empty plain index cannot be compared with a time)."""
+    return pd.Series(list(d.values()), index=pd.DatetimeIndex(list(d.keys())), dtype=float).sort_index()
+
+
 def _median_window(s, first=True):
     if s.empty:
         return None
@@ -523,7 +528,7 @@ def trend_alerts(well, df, ts, events, limits=None, rows=None):
     def add(kind, detail):
         out.append({"well": well, "kind": kind, "detail": detail})
 
-    pip = pd.Series({r["t"]: r["pip"] for r in run if r["pip"] and r["pip"] > 0}, dtype=float).sort_index()
+    pip = _series({r["t"]: r["pip"] for r in run if r["pip"] and r["pip"] > 0})
     if len(pip) >= 4:
         b, c = _median_window(pip), _median_window(pip, first=False)
         if c - b > L["pip_trend_psi"]:
@@ -536,7 +541,7 @@ def trend_alerts(well, df, ts, events, limits=None, rows=None):
         if pip.iloc[-1] < L["pip_low_psi"]:
             add("PIP below 200 psi", f"last {pip.iloc[-1]:.0f} psi at {pip.index[-1]:%H:%M}")
 
-    vx = pd.Series({r["t"]: r["vx"] for r in rows if r["vx"] and r["vx"] > 0}, dtype=float).sort_index()
+    vx = _series({r["t"]: r["vx"] for r in rows if r["vx"] and r["vx"] > 0})
     if len(vx):
         starts = [pd.Timestamp(e["start"]) for e in events]
         over = vx[vx > L["vib_high_g"]]
@@ -549,8 +554,7 @@ def trend_alerts(well, df, ts, events, limits=None, rows=None):
             if b >= 0.05 and c >= L["vib_double_ratio"] * b:
                 add("Vibration doubled", f"{b:.2f} → {c:.2f} G")
 
-    tm = pd.Series({r["t"]: r["tm"] for r in run if r["tm"] is not None and r["tm"] >= IMPLAUSIBLE_TEMP_F},
-                   dtype=float).sort_index()
+    tm = _series({r["t"]: r["tm"] for r in run if r["tm"] is not None and r["tm"] >= IMPLAUSIBLE_TEMP_F})
     ends = [pd.Timestamp(e["end"]) for e in events if e["end"]]
     if ends:
         tm = tm[tm.index > max(ends)]

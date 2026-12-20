@@ -74,6 +74,17 @@ def _kind(err):
     return "other"
 
 
+def _where(err):
+    """'📍 shutdowns.py line 557 (trend_alerts)': the innermost line of our own code, so an error can be fixed from
+    the Telegram message alone."""
+    frames = [f for f in traceback.extract_tb(err.__traceback__)
+              if "site-packages" not in f.filename and "dist-packages" not in f.filename]
+    if not frames:
+        return ""
+    f = frames[-1]
+    return f"\n📍 {os.path.basename(f.filename)} line {f.lineno} ({f.name})"
+
+
 async def run_once(bot, reason="scheduled"):
     """Export → analyse → Telegram + email. Never raises."""
     global _running
@@ -152,7 +163,7 @@ async def run_once(bot, reason="scheduled"):
         except Exception as e:
             kind = _kind(e)
             msg = str(e) or e.__class__.__name__
-            await notify(f"❌ Run failed: {msg[:1500]}")
+            await notify(f"❌ Run failed: {msg[:1500]}" + _where(e))
             print(traceback.format_exc())
             if os.path.exists(debug_path):
                 try:
