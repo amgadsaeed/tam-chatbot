@@ -21,12 +21,27 @@ STATUS_BTN = "#exportStatusButtonId"
 STEP_WAIT = 4            # seconds after each navigation click (as requested)
 FIRST_STATUS_WAIT = 60   # first look at Export Status after this many seconds
 STATUS_POLL = 15
-STATUS_MAX_WAIT = 600
+STATUS_MAX_WAIT = int(os.environ.get("MONITOR_EXPORT_WAIT_MIN", "30")) * 60   # a busy server queues exports
 EXPECTED_TAGS = int(os.environ.get("MONITOR_EXPECTED_TAGS", "19"))
 
 
 class ExportError(Exception):
     pass
+
+
+async def click_export_ok(page, tries=8):
+    """Close ProductionLink's 'Export Notification' popup ("...we are creating the file in the background") with OK."""
+    script = """() => { const b = document.getElementById('exportButtonOk');
+        if (b && b.offsetParent !== null) { b.click(); return true; } return false; }"""
+    for _ in range(tries):
+        for fr in page.frames:
+            try:
+                if await fr.evaluate(script):
+                    return True
+            except Exception:
+                pass
+        await asyncio.sleep(1)
+    return False
 
 
 def parse_count(text):
@@ -287,13 +302,9 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
             raise ExportError("The 'Export' button in the export window was not found.")
         await notify("📤 Export requested; waiting for ProductionLink to build the file...")
         await asyncio.sleep(3)
-        # optional "export started" notification dialog
-        try:
-            _, okb = await B.find_in_frames(page, 'div[aria-describedby$="exportstartdownloaddiv"] button', timeout=3)
-            if okb and await okb.is_visible():
-                await B.click(okb)
-        except Exception:
-            pass
+        # "Export Notification" popup for big exports: press OK
+        if await click_export_ok(page):
+            await notify("👌 Export Notification closed (file is built in the background)")
 
         zip_path = None
         waited = 3
@@ -325,7 +336,8 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
             await _close_status_dialog(sfr)
             if waited >= STATUS_MAX_WAIT:
                 raise ExportError(f"The export was not ready after {STATUS_MAX_WAIT // 60} minutes.")
-            await notify(f"⏳ Not ready yet ({rows[0]['status'] if rows else 'no rows'}); checking again in {STATUS_POLL}s")
+            await notify(f"⏳ Not ready yet ({rows[0]['status'] if rows else 'no rows'}) — {waited // 60} min so far, "
+                         f"waiting up to {STATUS_MAX_WAIT // 60} min")
             await asyncio.sleep(STATUS_POLL)
             waited += STATUS_POLL + 5
     finally:

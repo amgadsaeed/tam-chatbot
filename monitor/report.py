@@ -3,7 +3,7 @@ import html
 import os
 import sys
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -42,6 +42,11 @@ def _short(t, ref):
     return d.strftime("%H:%M") if ref and d.date() == ref.date() else d.strftime("%d %b %H:%M")
 
 
+def dur(hours):
+    """'(2 min)' under an hour, otherwise '(6.2 h)'."""
+    return f"({max(1, round(hours * 60))} min)" if hours < 1 else f"({hours:.1f} h)"
+
+
 def _group(items, keyf):
     out = {}
     for x in items:
@@ -61,9 +66,9 @@ def sections(r):
     S = []
 
     def isnew(sec, items):
-        return any(key_of(sec, x) in new for x in items)
+        return any(key_of(sec, x, r) in new for x in items)
 
-    S.append(("❌", "Missing from export", [(w, "", [], key_of("missing", w) in new) for w in r["missing_wells"]]))
+    S.append(("❌", "Missing from export", [(w, "", [], key_of("missing", w, r) in new) for w in r["missing_wells"]]))
     long_stop = {e["well"]: e["hours"] for e in r.get("shutdowns", []) if e["ongoing"] and e.get("long")}
     S.append(("🛑", "Stopped now", [(x["well"], (f"⏰ stopped {long_stop[x['well']]:.1f} h — " if x["well"] in long_stop else "")
                                      + (x["reason"] or "reason not shown")
@@ -83,8 +88,8 @@ def sections(r):
         times = [y["start"] for y in xs] + [y["end"] for y in xs if y["end"]] + [y.get("data_end") for y in xs] + \
             [a["start"] for y in xs for a in y.get("attempts", [])]
         f = tg([x for x in times if x])
-        keys = [(x, key_of("shutdowns", x)) for x in xs] + \
-            [(a, key_of("attempts", {"well": w, **a})) for x in xs for a in x.get("attempts", [])]
+        keys = [(x, key_of("shutdowns", x, r)) for x in xs] + \
+            [(a, key_of("attempts", {"well": w, **a}, r)) for x in xs for a in x.get("attempts", [])]
         n_new = sum(k in new for _, k in keys)
         mark = lambda k: f" {NEW}" if k in new and n_new < len(keys) else ""  # noqa: E731  (which line is new)
         summary = []
@@ -107,7 +112,7 @@ def sections(r):
                 line += "still stopped" + (f" (data ends {f(x['data_end'])})" if x.get("data_end") else "")
             else:
                 line += f"▶️ {f(x['end'])}"
-            line += f" ({x['hours']:.1f} h)"
+            line += f" {dur(x['hours'])}"
             reason = x["reason"] if x["reason"] and not x["reason"].startswith("vibration ≈ 0") else ""
             line += f" — {reason}" if reason else " — no reason logged — " + (
                 "seen from vibration + PIP" if x["method"] == "vibration + PIP" else "from power data")
@@ -119,7 +124,7 @@ def sections(r):
                 line += f" · ↩️ backspin seen {f(x['backspin'])}"
             if x.get("abnormal"):
                 line += f" · ⚠️ abnormal restart: {x['abnormal']}"
-            details.append(line + mark(key_of("shutdowns", x)))
+            details.append(line + mark(key_of("shutdowns", x, r)))
             for a in x.get("attempts", []):
                 src = {"vibration + PIP": "seen from vibration + PIP", "power data": "seen from power data"}.get(
                     a["source"], "")
@@ -130,7 +135,7 @@ def sections(r):
                 else:
                     txt = f"⚠️ restart attempt {f(a['start'])} → {a['how']} {f(a['end'])} ({a['minutes']} min)"
                 txt += f" — {a['reason'] or src}" if (a["reason"] or src) else ""
-                details.append("   " + txt + mark(key_of("attempts", {"well": w, **a})))
+                details.append("   " + txt + mark(key_of("attempts", {"well": w, **a}, r)))
         sdrows.append((w, " · ".join(summary), details, n_new > 0))
     S.append(("🔁", "Shutdowns (stop → restart)", sdrows))
     S.append(("📡", "No data at all (comms lost?)", [
@@ -141,11 +146,23 @@ def sections(r):
     S.append(("📶", "Data gaps (data came back)", [
         (w, "", [f"{tg([y['start'] for y in xs])(x['start'])} → {tg([y['start'] for y in xs])(x['end'])} "
                  f"({x['hours']:g} h)" for x in xs], isnew("outages", xs)) for w, xs in gaps.items()]))
-    lost = _group(r["lost"], lambda x: x["well"])
+    stopped_now = {x["well"] for x in r["stopped"]}
+    lost = _group([x for x in r["lost"] if not (x["well"] in stopped_now and x["tag"] in POWER_TAGS)],
+                  lambda x: x["well"])
     S.append(("❓", "Readings lost", [
         (w, "", [f"{x['tag']}: last value {t(x['last_seen'])}" for x in xs], isnew("lost", xs))
         for w, xs in lost.items()]))
-    zero = _group(r["zero"], lambda x: x["well"])
+    chronic = {}                      # well -> [text]: problems for the whole period, one line per well
+    for w, xs in _group([x for x in r["zero"] if x["whole_window"]], lambda x: x["well"]).items():
+        tags = {x["tag"] for x in xs}
+        chronic.setdefault(w, []).append(
+            "0: " + ("all downhole gauges" if tags >= ALL_GAUGES else ", ".join(x["tag"] for x in xs)))
+    for w, xs in _group([x for x in r.get("frozen", []) if x["whole_window"]], lambda x: x["well"]).items():
+        chronic.setdefault(w, []).append("frozen: " + ", ".join(
+            f"{x['tag']} {x['value']} {x['unit']}" + (" (fault)" if x.get("fault") else "") for x in xs))
+    for w in r.get("unjudged", []):
+        chronic.setdefault(w, []).append("cannot judge shutdowns (no power data, vibration never shows running)")
+    zero = _group([x for x in r["zero"] if not x["whole_window"]], lambda x: x["well"])
     zrows = []
     zero = dict(sorted(zero.items(), key=lambda kv: all(x["whole_window"] for x in kv[1])))  # recent first
     for w, xs in zero.items():
@@ -155,7 +172,7 @@ def sections(r):
                 else f"🔸 started {t(min(x['since'] for x in xs if not x['whole_window']))}")
         zrows.append((w, f"{what} — {when}", [], isnew("zero", xs)))
     S.append(("0️⃣", "Gauges reading 0 (running or no-power wells)", zrows))
-    frz = _group(r.get("frozen", []), lambda x: x["well"])
+    frz = _group([x for x in r.get("frozen", []) if not x["whole_window"]], lambda x: x["well"])
     frows = []
     for w, xs in sorted(frz.items(), key=lambda kv: all(x["whole_window"] for x in kv[1])):   # recent first
         frows.append((w, "", [f"{x['tag']} stuck at {x['value']} {x['unit']}"
@@ -169,8 +186,15 @@ def sections(r):
                   | {x["well"] for x in r.get("shutdowns", [])})
     no_power = set(r.get("no_power_wells", []))
     guess = {w["well"]: w.get("guess", "") for w in r["wells"]}
+    spans = {}
+    for e in r.get("shutdowns", []):
+        a = _dt(e["start"])
+        b = _dt(e["end"] or e.get("data_end") or r.get("generated"))
+        if a and b:
+            spans.setdefault(e["well"], []).append((a - timedelta(minutes=15), b + timedelta(minutes=30)))
+    in_sd = lambda x: any(a <= (_dt(x["time"]) or a) <= b for a, b in spans.get(x["well"], []))  # noqa: E731
     crows, nprows = [], []
-    for w, xs in _group(r["changes"], lambda x: x["well"]).items():
+    for w, xs in _group([x for x in r["changes"] if not in_sd(x)], lambda x: x["well"]).items():
         tags = {x["tag"] for x in xs}
         keep = [x for x in xs if not (w in stop_wells and x["tag"] in POWER_TAGS)
                 and not (x["tag"] == "Output Amps" and "Motor Amps" in tags)]
@@ -184,7 +208,8 @@ def sections(r):
     tr = _group(r.get("trends", []), lambda x: x["well"])
     S.append(("📊", "Trend alerts (dashboard rules)", [
         (w, "", [f"{x['kind']}: {x['detail']}" for x in xs], isnew("trends", xs)) for w, xs in tr.items()]))
-    sd = _group(r["sd"], lambda x: x[0])
+    sd_wells = {e["well"] for e in r.get("shutdowns", [])}
+    sd = _group([x for x in r["sd"] if x[0] not in sd_wells], lambda x: x[0])
     S.append(("📋", "Shutdown reason changes", [
         (w, "", [f"{tg([y[2] for y in xs])(x[2])}  {str(x[3]).lstrip(chr(39))}" for x in xs], isnew("sd", xs))
         for w, xs in sd.items()]))
@@ -197,14 +222,39 @@ def sections(r):
     S.append(("↕️", "PIP and vibration start/stop changes", [
         (x[0], f"{x[1]} — {str(x[2]).split(' (')[0]}", [f"PIP {x[3]}", f"Vibration {x[4]}"],
          isnew("pipvib", [x])) for x in r["pipvib"]]))
-    S.append(("ℹ️", "Cannot judge shutdowns (no power data and the vibration gauge never shows running)",
-              [(w, "", [], False) for w in r.get("unjudged", [])]))
+    def chronic_new(w):
+        return isnew("zero", [x for x in r["zero"] if x["well"] == w and x["whole_window"]]) or \
+            isnew("frozen", [x for x in r.get("frozen", []) if x["well"] == w and x["whole_window"]])
+    S.append(("🧰", "Long-standing gauge problems (whole period)", [
+        (w, " · ".join(chronic[w]), [], chronic_new(w)) for w in sorted(chronic, key=str.upper)]))
     return [s for s in S if s[2]]
 
 
 def _header(r):
     w = r.get("window") or ("", "")
     return f"Khalda ESP monitor — {nice(r['generated'])}", f"Data {nice(w[0])} → {nice(w[1])}"
+
+
+GLANCE = [("Stopped now", "🛑", "stopped"), ("Shutdowns (stop → restart)", "🔁", "with shutdowns"),
+          ("Missing from export", "❌", "missing"), ("No data at all (comms lost?)", "📡", "no data"),
+          ("Readings lost", "❓", "readings lost"), ("Gauges reading 0 (running or no-power wells)", "0️⃣", "new zeros"),
+          ("Frozen readings (same value for a long time)", "🧊", "frozen"),
+          ("Trend alerts (dashboard rules)", "📊", "trend alerts"), ("Sudden changes", "⚡", "sudden changes"),
+          ("Long-standing gauge problems (whole period)", "🧰", "long-standing")]
+
+
+def glance(r, secs=None):
+    """One line of counts: '🛑 2 stopped · 🔁 2 with shutdowns · ⚠️ 2 restart attempts · ...'."""
+    n = {name: len(items) for _, name, items in (secs if secs is not None else sections(r))}
+    out = []
+    for name, emoji, label in GLANCE[:2]:
+        if n.get(name):
+            out.append(f"{emoji} {n[name]} {label}")
+    tries = sum(len(e.get("attempts", [])) for e in r.get("shutdowns", []))
+    if tries:
+        out.append(f"⚠️ {tries} restart attempt" + ("s" if tries > 1 else ""))
+    out += [f"{emoji} {n[name]} {label}" for name, emoji, label in GLANCE[2:] if n.get(name)]
+    return " · ".join(out)
 
 
 def _counts(r):
@@ -229,6 +279,7 @@ def to_telegram(r):
         return "\n".join(head)
     head.append((f"{NEW} {n_new} new since the last report" if n_new else "Nothing new since the last report")
                 + f" · {n_flag} of {n_all} wells flagged")
+    head.append(glance(r, secs))
     blocks = ["\n".join(head)]
     for emoji, name, items in secs:
         lines = [f"<b>{emoji} {e(name)} ({len(items)})</b>"]
@@ -277,7 +328,8 @@ def to_html(r):
            "h2{font-size:16px;margin:18px 0 4px}")
     parts = [f"<html><head><style>{css}</style></head><body>",
              f"<h1 style='font-size:20px'>🛢 {e(title)}</h1><p>{e(win)}<br>"
-             f"{n_new} new item(s) since the last report · {n_flag} well(s) flagged · {n_all} wells in total</p>"]
+             f"{n_new} new item(s) since the last report · {n_flag} well(s) flagged · {n_all} wells in total<br>"
+             f"<b>{e(glance(r))}</b></p>"]
     secs = sections(r)
     if not secs:
         parts.append("<p>✅ No issues found.</p>")
@@ -296,6 +348,33 @@ def to_html(r):
     return "".join(parts)
 
 
+COLORS = {"red": "F8D7DA", "orange": "FFE5CC", "yellow": "FFF4C2", "green": "D9F2DF", "blue": "E3ECF8",
+          "grey": "ECEEF1", "new": "FF9999", "head": "F3F3F3"}
+SECTION_COLOR = {
+    "Missing from export": "red", "Stopped now": "red", "Shutdowns (stop → restart)": "red",
+    "No data at all (comms lost?)": "red", "Data gaps (data came back)": "orange", "Readings lost": "orange",
+    "Gauges reading 0 (running or no-power wells)": "orange", "Frozen readings (same value for a long time)": "orange",
+    "Trend alerts (dashboard rules)": "orange", "Changes on wells without power data (no Hz / amps in the export)": "yellow",
+    "Sudden changes": "yellow", "Long-standing gauge problems (whole period)": "grey"}
+
+
+def _paint(cells, color):
+    fill = PatternFill("solid", fgColor=COLORS[color])
+    for c in cells:
+        c.fill = fill
+
+
+def _status_color(status):
+    s = (status or "").lower()
+    if s.startswith("running"):
+        return "green"
+    if s.startswith("stopped") or s.startswith("missing"):
+        return "red"
+    if s.startswith("no power"):
+        return "grey"
+    return "orange"
+
+
 def to_xlsx(r, path):
     d = {"sd": r["sd"], "dt": r["dt"], "sensor": r["sensor"], "pipvib": r["pipvib"]}
     import contextlib
@@ -309,14 +388,20 @@ def to_xlsx(r, path):
     ws = wb.create_sheet("Summary", 0)
     title, win = _header(r)
     ws.append([title]); ws["A1"].font = Font(bold=True, size=13)
-    ws.append([win]); ws.append([])
+    secs = sections(r)
+    ws.append([win]); ws.append([glance(r, secs) or "No issues found"])
+    ws["A3"].font = Font(bold=True)
     ws.append(["Section", "Well", "Detail", "New"])
     for c in ws[4]:
         c.fill, c.font = head, bold
-    secs = sections(r)
     for emoji, name, items in secs:
         for well, summary, details, isnew in items:
             ws.append([name, well, _flat(summary, details), "NEW" if isnew else ""])
+            row = ws[ws.max_row]
+            _paint(row[:3], SECTION_COLOR.get(name, "blue"))
+            if isnew:
+                _paint(row[3:4], "new")
+                row[3].font = Font(bold=True, color="9C0006")
     if not secs:
         ws.append(["No issues found", "", "", ""])
     for col, w in zip("ABCD", [34, 18, 90, 6]):
@@ -353,11 +438,13 @@ def to_xlsx(r, path):
         reason = x["reason"] if x["reason"] and not x["reason"].startswith("vibration ≈ 0") else ""
         wsd.append([x["well"], "Shutdown", x["start"], x["end"] or "still stopped", f"{x['hours']:.1f} h",
                     reason or "no reason logged", x["method"], "; ".join(notes), "Yes" if x["ongoing"] else "",
-                    "NEW" if key_of("shutdowns", x) in new else ""])
+                    "NEW" if key_of("shutdowns", x, r) in new else ""])
+        _paint(wsd[wsd.max_row], "red" if x["ongoing"] else "green")
         for a in att:
             wsd.append([x["well"], "Restart attempt", a["start"], a["end"] or "still running at data end",
                         f"{a['minutes']} min", a["reason"] or "", a["source"], a["how"], "",
-                        "NEW" if key_of("attempts", {"well": x["well"], **a}) in new else ""])
+                        "NEW" if key_of("attempts", {"well": x["well"], **a}, r) in new else ""])
+            _paint(wsd[wsd.max_row], "orange")
     for col, w in zip("ABCDEFGHIJ", [18, 16, 17, 17, 10, 34, 17, 60, 9, 6]):
         wsd.column_dimensions[col].width = w
     wsd.freeze_panes = "A2"
@@ -368,6 +455,7 @@ def to_xlsx(r, path):
         c.fill, c.font = head, bold
     for w in r["wells"]:
         ws2.append([w["well"], w["status"], w["values"]])
+        _paint(ws2[ws2.max_row][1:2], _status_color(w["status"]))
     for col, w in zip("ABC", [18, 40, 60]):
         ws2.column_dimensions[col].width = w
     ws2.freeze_panes = "A2"

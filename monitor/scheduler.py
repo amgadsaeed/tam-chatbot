@@ -96,7 +96,10 @@ async def run_once(bot, reason="scheduled"):
     steps = []
 
     async def notify(text):
-        steps.append(text)
+        if text.startswith("⏳") and steps and steps[-1].startswith("⏳"):
+            steps[-1] = text                      # one waiting line that updates, not one line per check
+        else:
+            steps.append(text)
         if status is None:
             return
         try:

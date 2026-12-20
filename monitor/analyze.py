@@ -390,49 +390,50 @@ def analyze(zip_path, expected_wells, prev, limits, now):
     r["window"] = (sds["info"]["t_min"], sds["info"]["t_max"])
     r["generated"] = pd.Timestamp(now).strftime("%Y-%m-%d %H:%M")
 
-    keys = []
-    keys += [f"missing|{w}" for w in missing]
-    keys += [f"stop|{x['well']}|{x['since']}" for x in r["stopped"]]
-    keys += [f"event|{x['well']}|{x['time']}|{x['event']}" for x in r["events"]]
-    keys += [f"comms|{x['well']}|{x['last_seen']}" for x in r["comms_lost"]]
-    keys += [f"lost|{x['well']}|{x['tag']}|{x['last_seen']}" for x in r["lost"]]
-    keys += [f"zero|{x['well']}|{x['tag']}|{x['since']}" for x in r["zero"]]
-    keys += [f"frz|{x['well']}|{x['tag']}|{x['since']}" for x in r["frozen"]]
-    keys += [f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}" for x in r["changes"]]
-    keys += [f"sd|{x[0]}|{x[2]}|{x[3]}" for x in r["sd"]]
-    keys += [f"sdev|{x['well']}|{x['start']}|{x['end']}" for x in r["shutdowns"]]
-    keys += [f"try|{e['well']}|{a['start']}" for e in r["shutdowns"] for a in e.get("attempts", [])]
-    keys += [f"gap|{x['well']}|{x['start']}" for x in r["outages"]]
-    keys += [f"trend|{x['well']}|{x['kind']}" for x in r["trends"]]
-    keys += [f"dt|{x[0]}|{x[2]}" for x in r["dt"]]
-    keys += [f"s3|{x[0]}|{x[1]}" for x in r["sensor"]]
-    keys += [f"s4|{x[0]}|{x[1]}" for x in r["pipvib"]]
+    keys = [key_of("missing", w, r) for w in missing]
+    for sec in ("stopped", "events", "comms_lost", "lost", "zero", "frozen", "changes", "sd", "shutdowns",
+                "outages", "trends", "dt", "sensor", "pipvib"):
+        keys += [key_of(sec, x, r) for x in r[sec]]
+    keys += [key_of("attempts", {"well": e["well"], **a}, r) for e in r["shutdowns"] for a in e.get("attempts", [])]
     prev_keys = set((prev or {}).get("keys") or [])
     r["keys"] = keys
     r["new_keys"] = [k for k in keys if k not in prev_keys]
     return r
 
 
-def key_of(section, item):
-    """The NEW-marker key for one report item (must match the keys built in analyze)."""
+def _carried(t, r):
+    """True when a table row's time is the start of the export window: a value carried over from before,
+    not a change inside this window (its time moves with the window, so it must not count as new)."""
+    try:
+        start = pd.Timestamp(str((r or {}).get("window", ("",))[0]).replace("T", " "))
+        return pd.Timestamp(str(t).replace("T", " ")) <= start + pd.Timedelta(minutes=5)
+    except (ValueError, TypeError, IndexError):
+        return False
+
+
+def key_of(section, item, r=None):
+    """The NEW-marker key for one report item. Items that span the whole window (or were carried over from before
+    it) are keyed without the window's start time, which moves every run."""
     x = item
+    since = lambda: "whole" if x.get("whole_window") else x["since"]  # noqa: E731
+    t = lambda v: "start" if _carried(v, r) else v  # noqa: E731
     return {
         "missing": lambda: f"missing|{x}",
         "stopped": lambda: f"stop|{x['well']}|{x['since']}",
-        "events": lambda: f"event|{x['well']}|{x['time']}|{x['event']}",
+        "events": lambda: f"event|{x['well']}|{t(x['time'])}|{x['event']}",
         "comms_lost": lambda: f"comms|{x['well']}|{x['last_seen']}",
         "lost": lambda: f"lost|{x['well']}|{x['tag']}|{x['last_seen']}",
-        "zero": lambda: f"zero|{x['well']}|{x['tag']}|{x['since']}",
-        "frozen": lambda: f"frz|{x['well']}|{x['tag']}|{x['since']}",
-        "shutdowns": lambda: f"sdev|{x['well']}|{x['start']}|{x['end']}",
+        "zero": lambda: f"zero|{x['well']}|{x['tag']}|{since()}",
+        "frozen": lambda: f"frz|{x['well']}|{x['tag']}|{since()}",
+        "shutdowns": lambda: f"sdev|{x['well']}|{'from_start' if x.get('from_start') else x['start']}|{x['end']}",
         "attempts": lambda: f"try|{x['well']}|{x['start']}",
         "outages": lambda: f"gap|{x['well']}|{x['start']}",
         "trends": lambda: f"trend|{x['well']}|{x['kind']}",
         "changes": lambda: f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}",
-        "sd": lambda: f"sd|{x[0]}|{x[2]}|{x[3]}",
-        "dt": lambda: f"dt|{x[0]}|{x[2]}",
-        "sensor": lambda: f"s3|{x[0]}|{x[1]}",
-        "pipvib": lambda: f"s4|{x[0]}|{x[1]}",
+        "sd": lambda: f"sd|{x[0]}|{t(x[2])}|{x[3]}",
+        "dt": lambda: f"dt|{x[0]}|{t(x[2])}" + (f"|{x[3]}" if _carried(x[2], r) and len(x) > 3 else ""),
+        "sensor": lambda: f"s3|{x[0]}|{t(x[1])}",
+        "pipvib": lambda: f"s4|{x[0]}|{t(x[1])}",
     }[section]()
 
 
