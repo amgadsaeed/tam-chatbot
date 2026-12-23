@@ -49,9 +49,14 @@ Send `/monitor` to the bot:
 
 - **⏸ Pause / ▶️ Resume** — stop or restart the automatic runs.
 - **🔄 Run now** — run immediately (also works while paused).
-- **⚙️ Settings** — how often (1, 2, 3, 4 or 6 h), how many hours of data each export covers
-  (12/24/48 h), and how sensitive the alerts are (Sensitive / Normal / Relaxed).
-- **📄 Last report** — shows the last summary again.
+- **⚙️ Settings** — how often (1, 2, 3, 4 or 6 h) and how many hours of data each export covers (12/24/48 h).
+- **📄 Last report** — shows the last summary again (even when Telegram reports are off).
+- **✅/⬜ Email** and **✅/⬜ Telegram** — where the reports go. At the start: email only. One of the two must stay on;
+  to stop all reports use ⏸ Pause. With Telegram off, scheduled runs send nothing there except login-code questions
+  and errors. If an email cannot be sent, that report goes to Telegram instead, so it is never lost.
+- **✅/⬜ Charts** — attach the 1-day ProductionLink charts (see below).
+- **⚡ Sudden-change limits** — press Amps, Hz, PIP, Pd, Temperature or Vibration and pick a new limit, or use a
+  ready-made set (Sensitive / Normal / Relaxed). Smaller number = more alerts. It applies from the next run.
 
 Fine-tune one limit with `/monitor_set <name> <number>`, e.g. `/monitor_set pip 80`.
 Names: `amps_pct` (15 %), `hz` (2), `pip` (100 psi), `pd` (150 psi), `temp` (10 °F), `vib` (0.3 G),
@@ -71,17 +76,32 @@ from the last stopped reading before it to the first stopped reading after it),
 
 Only your chat (MONITOR_CHAT_ID) can use these buttons.
 
-## What the report flags (most important first)
+## 1-day charts
+
+For every well with restart attempts, no data, data gaps, readings lost, changes without power data or sudden changes,
+the bot opens the well in ProductionLink, presses **1 D** and attaches the chart (`WELL_1D.jpg`). This takes about a
+minute per well, so the report arrives later, and well requests to the bot wait until it is done.
+A chart is only attached when the name in the chart's header is the right well and the period is 1 day. Charts that
+could not be taken are listed at the end of the report with the reason; the report is sent anyway. Limits: 30 wells and
+25 minutes per run (`MONITOR_CHART_MAX_WELLS`, `MONITOR_CHART_MAX_MIN` environment variables in the workflow).
+
+## What the report flags
+
+Every section is sorted newest first; inside one well, events run from oldest to newest. Next to each well name, in
+every section, is its **status now**: 🔴 STOPPED since …, 🟢 RUNNING (restarted …), 🟡 JUST RESTARTED (running again for
+less than about 10 minutes, too early to confirm), ⚫ NO DATA since …, 🟠 LOOKS STOPPED,
+⚪ UNKNOWN (no power data to tell).
 
 1. **Missing from export** — wells in the export list with no file in the zip.
-2. **Stopped now** — with the shutdown reason; ⏰ when it has been stopped 6 h or more.
-   **Shutdowns (stop → restart)** — every shutdown with start, end, duration and reason, judged from the power
+2. **Stopped now** — each stopped well with its whole story: stops, restart attempts and restarts in time order;
+   ⏰ when it has been stopped 6 h or more. **Shut down, then restarted** — the same story for wells that came back.
+   They list every shutdown with start, end, duration and reason, judged from the power
    data (Status-Motor, Hz, amps) AND the downhole gauges on every well, because often only vibration, PIP, Pd and
    temperatures change. A shutdown seen on the gauges starts at the minute PIP started rising while vibration is
    ≤ 0.15 G. If the power data still says running, it is reported "power data did not show it" and the power data
    is flagged as suspect. Shutdowns under 90 s are ignored. A stop inside a data gap starts at the last data before
    the gap; if the data ends while stopped, the duration counts to the end of the data ("data ends hh:mm").
-   Inside a shutdown, every **restart attempt** gets its own line ("⚠️ restart attempt 18:48 → tripped 19:01
+   Inside a shutdown, every **restart attempt** gets its own line ("⚠️ 18:48 restart attempt → tripped 19:01
    (13 min) — Motor Current OL Alarm"). An attempt is: one power reading of running (Status-Motor Running,
    Hz > 0.1 or amps > 5); or at least 2 of these on the gauges within 2 min — vibration back above 0.15 G, PIP falls
    5 psi, Pd rises 20 psi, motor temp rises; or a new shutdown reason while stopped. A run ends the shutdown only
@@ -101,16 +121,17 @@ Only your chat (MONITOR_CHAT_ID) can use these buttons.
    fixed speed is normal). A temperature stuck at 14.0 °F is marked "sensor fault value". Recent ones first.
 7. **Changes on wells without power data** — wells whose export has no Hz / amps; their pressure,
    temperature and vibration changes get their own section, with a hint (vibration ≈ 0 → "looks stopped").
-8. **Sudden changes** — last 30 min vs the 2 hours before, beyond the limits above.
+8. **Sudden changes** — a 30-min level vs the 2 hours before, beyond the limits above, followed by the last value and
+   whether it is back to normal, partly back, or still high / low.
 9. Your existing shift-SD tables: shutdown reason changes, downtime indicator changes, sensor events,
    PIP/vibration start-stop changes.
 
 10. **Long-standing gauge problems (whole period)** — gauges reading 0 or frozen for the whole period, and wells
    whose shutdowns cannot be judged, grouped at the end with one line per well.
 
-The first line of the report counts each kind of finding (🛑 stopped · 🔁 with shutdowns · ⚠️ restart attempts · ...).
+The first line of the report counts each kind of finding (🛑 stopped now · 🔁 restarted · ⚠️ restart attempts · ...).
 Things a shutdown already explains are left out: the Hz / amps of a stopped well, sudden changes during a shutdown,
-and shutdown-reason rows of wells already listed under Shutdowns (they stay in the Last SD sheet).
+and shutdown-reason and start/stop rows of wells already listed with a shutdown (they stay in the Last SD sheet).
 
 Items that were not in the previous report are marked 🆕 (NEW in the email). Problems that cover the whole period,
 and values carried over from before the period, keep the same label when the period moves, so they are only new once.
