@@ -7,8 +7,11 @@ Every well is judged from BOTH sources, because often nothing changes in Status-
   * downhole gauges — a shutdown starts when vibration is at stopped level (<= 0.15 G) and PIP rises, timed back
                       to the minute PIP started rising. On a well whose power data still says running, the stop must
                       hold for a few readings (power data is then flagged as suspect).
-Inside a shutdown, any sign of running is a restart attempt: one power reading of running, or at least 2 of
-(vibration back above 0.15 G, PIP falls, Pd rises, motor temp rises) within 2 minutes, or a new shutdown reason.
+Inside a shutdown, a sign of running is a restart attempt: one power reading of running; or, on the gauges, vibration
+back above 0.15 G AND (PIP dropping OR Pd increasing) compared with the last stopped readings; or a new shutdown reason.
+Motor temperature is never used as a sign of running: it also rises after a stop. A PIP / Pd that was already moving
+that way while the well was stopped does not count. A gauge that reads 0 says nothing.
+Power data that has been quiet for 30 min says nothing about now: the gauges decide.
 A run counts as a successful restart only if it lasts 10 min or more, does not end in a trip and PIP gets back
 at least half way to its level before the stop (or if it lasts 30 min or more).
 """
@@ -30,11 +33,10 @@ DEFAULTS = {
     "min_stop_sec": 90,        # dashboard: shutdowns shorter than 90 s are ignored (not used for restart attempts)
     # restart attempts
     "min_attempt_sec": 60,     # from the last stopped reading before to the first stopped reading after
-    "attempt_window_min": 2,   # sensor signs must come together within this many minutes
-    "attempt_min_signals": 2,  # how many of: vibration back, PIP falls, Pd rises, motor temp rises
+    "power_quiet_min": 30,     # power tags silent this long: the gauges alone decide
+    "slow_stop_min": 5,        # vibration at stopped level this long + PIP up or Pd down = stopped, however slowly
     "attempt_pip_fall_psi": 5.0,
     "attempt_pd_rise_psi": 20.0,
-    "attempt_tm_rise_f": 1.0,
     "restart_ok_min": 10,      # a run this long (no trip, PIP recovering) ends the shutdown
     "restart_pip_recover_pct": 50,   # PIP must come back this % of the way from its stopped peak to its level before
     "short_run_min": 30,       # a restart that stops again within this many minutes is a short run
@@ -98,9 +100,12 @@ def _rows(df, ts):
         vx = _num(g("vx"))
         if vx is None:
             vx = _num(g("vy"))
+        pip, pd_, tm = _num(g("pip")), _num(g("pd")), _num(g("tm"))
+        if not vx and not pip and not pd_ and not tm:
+            vx = None                             # every gauge reads 0: the gauge is dead, not the well
         out.append({"t": pd.Timestamp(r[ts]), "motor": _txt(g("motor")).lower(), "hz": _num(g("hz")),
                     "ma": ma, "oa": oa, "amps": None if ma is None and oa is None else (ma or 0) + (oa or 0),
-                    "pip": _num(g("pip")), "pd": _num(g("pd")), "vx": vx, "tm": _num(g("tm")),
+                    "pip": pip or None, "pd": pd_ or None, "vx": vx, "tm": tm,
                     "sdc": _txt(g("sdc")), "sdl": _txt(g("sdl")), "bs": _txt(g("bs")).lower()})
     return out
 
@@ -119,26 +124,6 @@ def _pstate(r):
 
 def _is_sensor(r):
     return r["pip"] is not None or r["vx"] is not None
-
-
-def _signals(a, b, L):
-    """Signs of running on sensor row b compared with the sensor row a before it."""
-    f = set()
-    if b["vx"] is not None and b["vx"] > L["vib_stop_g"]:
-        f.add("vibration")
-    if a is None:
-        return f
-    if a["pip"] is not None and b["pip"] is not None and a["pip"] - b["pip"] >= L["attempt_pip_fall_psi"]:
-        f.add("PIP")
-    if a["pd"] is not None and b["pd"] is not None:
-        both = a["pip"] is not None and b["pip"] is not None
-        head_up = both and (b["pd"] - b["pip"]) - (a["pd"] - a["pip"]) >= L["attempt_pd_rise_psi"]
-        pip_flat = not both or b["pip"] <= a["pip"] + 1
-        if head_up or (b["pd"] - a["pd"] >= L["attempt_pd_rise_psi"] and pip_flat):
-            f.add("Pd")
-    if a["tm"] is not None and b["tm"] is not None and b["tm"] - a["tm"] >= L["attempt_tm_rise_f"]:
-        f.add("motor temp")
-    return f
 
 
 def _sensor_stop(a, b, L, strict=True):
@@ -205,17 +190,148 @@ class _Engine:
     def __init__(self, well, rows, L, power, sensors):
         self.well, self.rows, self.L, self.power, self.sensors = well, rows, L, power, sensors
         self.reasons = _reason_events(rows)
+        self.first_reason = self._first_reason()
         self.used_reasons = set()
         self.sds, self.used_gaps = [], set()
         self.sd = self.tr = None
         self.last_ok = -1          # last sensor row with running vibration (for timing a gauge stop)
+        self.low = None            # running: first row of the present spell of stopped-level vibration
+        self.back = None           # stopped: first row of the present spell of running-level vibration
+        self.quiet = []            # stopped: (time, PIP, Pd) of the readings with stopped-level vibration
+        self.last_power = None     # time of the last power reading
+        self.last_ps = None        # what it said
+        self.only_speed = False    # stopped: the drive logs a set speed, but the gauges show no run
+        self.ignore_stopped = False   # the gauges proved a restart the power data does not show
 
     # ---------- helpers
+    def _first_reason(self):
+        """Row of the first reason in the data, if that tag said nothing before it (not even 'Normal')."""
+        i = min(self.reasons, default=None)
+        if i is None:
+            return None
+        v = self.reasons[i]
+        keys = [k for k in ("sdc", "sdl") if self.rows[i][k] == v]
+        return None if any(r[k] for r in self.rows[:i] for k in keys) else i
+
+    def _gauges_show_running(self, i):
+        """Is the vibration above stopped level around row i (the next reading within 10 min, else the last 30 min)?"""
+        L, rows = self.L, self.rows
+        ahead = [x["vx"] for x in _window(rows, i, pd.Timedelta(0), 10 * MIN) if x["t"] >= rows[i]["t"] and x["vx"] is not None]
+        past = [x["vx"] for x in _window(rows, i, pd.Timedelta(minutes=30)) if x["vx"] is not None]
+        v = ahead[0] if ahead else past[-1] if past else None
+        return v is not None and v > L["vib_stop_g"]
+
+    def _one_noisy_reading(self, i):
+        """A stopped-level reading followed at once by running vibration."""
+        ahead = [x["vx"] for x in _window(self.rows, i, pd.Timedelta(0), 10 * MIN)
+                 if x["t"] > self.rows[i]["t"] and x["vx"] is not None]
+        return bool(ahead) and ahead[0] > self.L["vib_stop_g"]
+
+    def _speed_without_run(self, t0, i):
+        """Since t0 the drive gave only a speed (no 'Running', no amps) while the vibration stayed at stopped level."""
+        rows, vib = self.rows, []
+        for j in range(i, -1, -1):
+            r = rows[j]
+            if r["t"] < t0:
+                break
+            if self._real_run(r):
+                return False
+            if r["vx"] is not None and r["t"] >= t0 + 3 * MIN:
+                vib.append(r["vx"])
+        return self.sensors and len(vib) >= 2 and max(vib) <= self.L["vib_stop_g"]
+
+    @staticmethod
+    def _real_run(r):
+        return r["motor"] in RUN_WORDS or (r["ma"] or 0) > 5 or (r["oa"] or 0) > 5
+
+    def _seed_quiet(self, i, j):
+        """Start the stopped readings to compare with from rows i..j."""
+        self.back = None
+        self.quiet = [(x["t"], x["pip"], x["pd"]) for x in self.rows[i:j + 1]
+                      if x["vx"] is not None and x["vx"] <= self.L["vib_stop_g"]]
+
     def _prev_sensor(self, i):
         for j in range(i - 1, -1, -1):
             if _is_sensor(self.rows[j]):
                 return self.rows[j]
         return None
+
+    def _fresh(self, t):
+        """Does the power data still talk? If not, an old 'Stopped' or 'Running' says nothing about now."""
+        return self.power and self.last_power is not None and \
+            t - self.last_power <= pd.Timedelta(minutes=self.L["power_quiet_min"])
+
+    def _moved(self, k, t, v):
+        """How far PIP (k=1) dropped or Pd (k=2) rose since the last stopped reading, beyond the trend it already had."""
+        pts = [(x[0], x[k]) for x in self.quiet if x[k] is not None]
+        if v is None or not pts:
+            return 0.0
+        sign = -1 if k == 1 else 1
+        t1, v1 = pts[-1]
+        old = next((x for x in reversed(pts) if t1 - x[0] >= 8 * MIN), pts[0])
+        gap = (t1 - old[0]).total_seconds()
+        slope = (v1 - old[1]) / gap if gap >= 60 else 0.0
+        expected = v1 + (slope * (t - t1).total_seconds() if slope * sign > 0 else 0.0)
+        return sign * (v - expected)
+
+    def _gauges_run(self, i):
+        """Vibration back AND (PIP dropping OR Pd increasing)."""
+        L, r = self.L, self.rows[i]
+        if self.back is None or r["vx"] is None:
+            return False
+        if self._moved(1, r["t"], r["pip"]) >= L["attempt_pip_fall_psi"]:
+            return True
+        up = self._moved(2, r["t"], r["pd"])
+        if up < L["attempt_pd_rise_psi"]:
+            return False
+        pip0 = next((x[1] for x in reversed(self.quiet) if x[1] is not None), None)
+        return pip0 is None or r["pip"] is None or up - (r["pip"] - pip0) >= L["attempt_pd_rise_psi"]   # not just Pd = PIP
+
+    def _track(self, r, i):
+        """Follow the vibration spell while stopped."""
+        if r["vx"] is None:
+            return
+        if r["vx"] <= self.L["vib_stop_g"]:
+            self.back = None
+            self.quiet.append((r["t"], r["pip"], r["pd"]))
+        elif self.back is None:
+            self.back = i
+
+    def _slow_stop(self, i):
+        """Vibration dropped to stopped level and stayed there while PIP crept up or Pd fell."""
+        L, rows, r = self.L, self.rows, self.rows[i]
+        if self.low is None or self.last_ok < 0 or r["t"] - rows[self.low]["t"] < pd.Timedelta(minutes=L["slow_stop_min"]):
+            return False
+        if r["pd"] is not None and r["pip"] is not None and r["pd"] - r["pip"] > L["boost_head_psi"]:
+            return False                                       # the pump still adds head
+        vib0 = _median([x["vx"] for x in _window(rows, self.last_ok, pd.Timedelta(minutes=30))])
+        if vib0 is None or vib0 <= L["vib_run_g"]:
+            return False
+        near = [x for x in _window(rows, self.last_ok, 10 * MIN) if _is_sensor(x)]
+        p0 = next((x["pip"] for x in reversed(near) if x["pip"] is not None), None)
+        d0 = next((x["pd"] for x in reversed(near) if x["pd"] is not None), None)
+        return (p0 is not None and r["pip"] is not None and r["pip"] - p0 >= L["pip_rise_stop_psi"]) or \
+            (d0 is not None and r["pd"] is not None and d0 - r["pd"] >= L["attempt_pd_rise_psi"])
+
+    def _stopped_at_start(self):
+        """The data begins with 10 min of stopped-level vibration and no pump head, and PIP rises or there is hardly any
+        vibration at all (some wells run at 0.10 G). A first power reading of running must come with more vibration."""
+        L, rows = self.L, self.rows
+        first = [x for x in _window(rows, 0, pd.Timedelta(0), 10 * MIN)]
+        if self.power and any(_pstate(x) for x in first):
+            return False
+        g = [x for x in first if x["vx"] is not None]
+        pips = [x["pip"] for x in first if x["pip"] is not None]
+        rising = len(pips) >= 2 and pips[-1] - pips[0] >= L["pip_rise_stop_psi"]
+        if not rising and any(x["vx"] > 0.05 for x in g):
+            return False
+        k = next((j for j, x in enumerate(rows) if _pstate(x)), None) if self.power else None
+        if k is not None and _pstate(rows[k]) == "Running":
+            later = [x["vx"] for x in rows[k:] if x["vx"] is not None][:5]
+            if not later or max(later) <= L["vib_stop_g"]:
+                return False
+        return self.sensors and len(g) >= 3 and all(0 < x["vx"] <= L["vib_stop_g"] for x in g) and not any(
+            x["pd"] is not None and x["pip"] is not None and x["pd"] - x["pip"] > L["boost_head_psi"] for x in g)
 
     def _confirm_gauge_stop(self, i):
         """On a well whose power data says running: the gauges must clearly show a stop."""
@@ -256,20 +372,25 @@ class _Engine:
         amps = [x["ma"] for x in before if x["ma"] is not None and x["ma"] > 5] or \
                [x["oa"] for x in before if x["oa"] is not None and x["oa"] > 5]
         own = [v for j, v in self.reasons.items() if start - pd.Timedelta(minutes=15) <= rows[j]["t"] <= rows[i]["t"]]
-        self.sd = {"start": start, "seen": rows[i]["t"], "own_reason": own[-1] if own else None, "last_gstop": rows[i]["t"], "method": method, "power_missed": power_missed,
+        self.sd = {"start": start, "seen": rows[i]["t"], "own_reason": own[-1] if own else None, "method": method, "power_missed": power_missed,
                    "power_ok": not power_missed, "confirmed": False, "attempts": [], "last_stop": rows[i]["t"],
                    "pip0": _median([x["pip"] for x in before if x["t"] >= rows[si]["t"] - pd.Timedelta(minutes=30)]),
                    "peak": None, "amps0": _median(amps), "short_run_min": None}
-        self.tr = None
+        self.tr = self.low = None
+        self._seed_quiet(si, i)
+        self.ignore_stopped = self.only_speed = False
 
-    def _close(self, end, ongoing):
+    def _close(self, end, ongoing, by=""):
+        """by: what showed the restart ('power data' or 'vibration + PIP')."""
         sd = self.sd
+        sd["restart_by"] = by
         sd["end"], sd["ongoing"] = end, ongoing
         self.sds.append(sd)
-        self.sd = self.tr = None
+        self.sd = self.tr = self.low = None
 
     def _begin_try(self, start, source):
-        self.tr = {"start": start, "source": source, "before": self.sd["last_stop"], "min_pip": None, "sstop": None}
+        self.tr = {"start": start, "source": source, "before": self.sd["last_stop"], "min_pip": None, "sstop": None,
+                   "low": None, "vib": []}
 
     def _trip_reason(self, t0, t1):
         for i, v in self.reasons.items():
@@ -278,10 +399,13 @@ class _Engine:
                 return v
         return ""
 
-    def _end_try(self, i):
+    def _end_try(self, i, now):
         """The run that started at tr['start'] ended at row i (first stopped reading)."""
         L, sd, tr, t_end = self.L, self.sd, self.tr, self.rows[i]["t"]
         self.tr = None
+        old = self.quiet[-1:]
+        self._seed_quiet(i, now)                    # the next run is measured from here
+        self.quiet = self.quiet or old
         if (t_end - tr["before"]).total_seconds() < L["min_attempt_sec"]:
             sd["last_stop"] = t_end
             return
@@ -293,12 +417,12 @@ class _Engine:
             recovered = tr["min_pip"] <= sd["pip0"] + L["restart_pip_recover_pct"] / 100 * (sd["peak"] - sd["pip0"])
         if dur >= pd.Timedelta(minutes=L["restart_ok_min"]) and not reason and recovered:
             sd["short_run_min"] = int(round(dur.total_seconds() / 60))
-            self._close(tr["start"], False)
+            self._close(tr["start"], False, tr["source"])
             ps = _pstate(self.rows[i]) if self.power else None
             if ps == "Stopped":
                 self._start_stop(i, "power data")
             else:
-                self._start_stop(i, "vibration + PIP", power_missed=self.power)
+                self._start_stop(i, "vibration + PIP", power_missed=self._fresh(t_end))
             return
         sd["attempts"].append({"start": tr["start"], "end": t_end, "reason": reason, "source": tr["source"],
                                "how": "tripped" if reason else "stopped again",
@@ -308,23 +432,31 @@ class _Engine:
     # ---------- main loop
     def run(self):
         L, rows = self.L, self.rows
-        win = pd.Timedelta(minutes=L["attempt_window_min"])
-        prev_s, flags = None, {}
+        prev_s = None
+        if self._stopped_at_start():
+            self._start_stop(0, "vibration + PIP")
         for i, r in enumerate(rows):
             t = r["t"]
             ps = _pstate(r) if self.power else None
             sens = _is_sensor(r) and self.sensors
-            if sens:
-                flags[i] = _signals(prev_s, r, L)
+            if ps:
+                self.last_power, self.last_ps = t, ps
+                if ps == "Running":
+                    self.ignore_stopped = False
+            fresh = self._fresh(t)
             if self.sd is None:                                        # running
-                if ps == "Stopped":
+                if sens and r["vx"] is not None:
+                    self.low = None if r["vx"] > L["vib_stop_g"] else i if self.low is None else self.low
+                if ps == "Stopped" and not (self.ignore_stopped and self._gauges_show_running(i)):
                     self._start_stop(i, "power data")
                 elif sens and _sensor_stop(prev_s, r, L) and not (
-                        r["pd"] is not None and r["pd"] - r["pip"] > L["boost_head_psi"]):   # pump still adds head
-                    if not self.power:
+                        r["pd"] is not None and r["pd"] - r["pip"] > L["boost_head_psi"]) and not self._one_noisy_reading(i):   # pump still adds head
+                    if not fresh or self.ignore_stopped:
                         self._start_stop(i, "vibration + PIP")
                     elif self._confirm_gauge_stop(i):
                         self._start_stop(i, "vibration + PIP", power_missed=True)
+                if self.sd is None and sens and (not fresh or self.ignore_stopped) and self._slow_stop(i):
+                    self._start_stop(i, "vibration + PIP")
                 if self.sd is None and sens and r["vx"] is not None and r["vx"] > L["vib_stop_g"]:
                     self.last_ok = i
             else:
@@ -343,24 +475,19 @@ class _Engine:
                     gstop = sens and _sensor_stop(prev_s, r, L, strict=False)
                     if ps == "Stopped" or gstop:
                         sd["last_stop"] = t
-                    if gstop:
-                        sd["last_gstop"] = t
-                    if ps == "Running" and sd["power_ok"]:
+                    if sens:
+                        self._track(r, i)
+                    if ps == "Running" and sd["power_ok"] and (not self.only_speed or self._real_run(r)):
                         self._begin_try(t, "power data")
-                    elif sens and sd["confirmed"] and flags.get(i) and not gstop:
-                        recent, j = [], i
-                        while j >= 0 and rows[j]["t"] >= t - win:
-                            if flags.get(j) and rows[j]["t"] > sd["last_gstop"]:
-                                recent.append(j)
-                            j -= 1
-                        got = set().union(*(flags[j] for j in recent)) if recent else set()
-                        if len(got) >= L["attempt_min_signals"]:
-                            self._begin_try(rows[recent[-1]]["t"], "vibration + PIP")
+                    elif sens and sd["confirmed"] and self._gauges_run(i):
+                        self._begin_try(rows[self.back]["t"], "vibration + PIP")
                     if self.tr is None and i in self.reasons and i not in self.used_reasons:
                         self.used_reasons.add(i)
                         v = self.reasons[i]
                         if v == sd["own_reason"]:
                             pass
+                        elif sd["own_reason"] is None and sd["start"] == rows[0]["t"] and self.first_reason == i:
+                            sd["own_reason"] = v                       # first reason in the data, well stopped before it
                         elif sd["own_reason"] is None and t - sd["seen"] <= pd.Timedelta(minutes=L["reason_grace_min"]):
                             sd["own_reason"] = v                       # the stop's own reason, logged late
                         else:
@@ -373,6 +500,7 @@ class _Engine:
                 if self.tr is not None:                                # trying to run
                     tr = self.tr
                     if sens and r["pip"] is not None and r["t"] >= tr["start"]:
+                        tr["pip"] = r["pip"]
                         tr["min_pip"] = min(tr["min_pip"] if tr["min_pip"] is not None else r["pip"], r["pip"])
                     end_at = None
                     if r["t"] > tr["start"]:
@@ -387,20 +515,33 @@ class _Engine:
                                     tr["sstop"] = i if tr["sstop"] is None else tr["sstop"]
                                 else:
                                     tr["sstop"] = None
-                        elif sens and _sensor_stop(prev_s, r, L, strict=False):
-                            end_at = i
+                        elif sens:
+                            if r["vx"] is not None:
+                                tr["vib"].append(r["vx"])
+                                tr["low"] = None if r["vx"] > L["vib_stop_g"] else i if tr["low"] is None else tr["low"]
+                            if _sensor_stop(prev_s, r, L, strict=False):
+                                end_at = i
+                            elif tr["low"] is not None and t - rows[tr["low"]]["t"] >= pd.Timedelta(minutes=L["slow_stop_min"]):
+                                end_at = tr["low"]     # vibration gone again, whatever PIP does
                     if end_at is not None:
-                        self._end_try(end_at)
+                        self._end_try(end_at, i)
                     elif t - tr["start"] >= pd.Timedelta(minutes=L["short_run_min"]):
-                        self._close(tr["start"], False)               # a good long run: restarted
-                        self.last_ok = i
+                        if tr["source"] == "power data" and self._speed_without_run(tr["start"], i):
+                            self.tr, self.only_speed = None, True     # only a set speed: still stopped
+                            prev_s = r if _is_sensor(r) else prev_s
+                            continue
+                        against = tr["source"] != "power data" and self.last_ps == "Stopped"
+                        self._close(tr["start"], False, tr["source"])    # a good long run: restarted
+                        self.last_ok, self.ignore_stopped = i, against
             if _is_sensor(r):
                 prev_s = r
         end_t = rows[-1]["t"]
+        if self.tr is not None and self.tr["source"] == "power data" and self._speed_without_run(self.tr["start"], len(rows) - 1):
+            self.tr = None
         if self.tr is not None:
             tr = self.tr
             if end_t - tr["start"] >= pd.Timedelta(minutes=L["restart_ok_min"]):
-                self._close(tr["start"], False)
+                self._close(tr["start"], False, tr["source"])
             else:
                 self.sd["attempts"].append({"start": tr["start"], "end": None, "reason": "", "source": tr["source"],
                                             "how": "still running at data end",
@@ -409,6 +550,29 @@ class _Engine:
         elif self.sd is not None:
             self._close(end_t, True)
         return self.sds
+
+
+def _evidence(rows, sd, L):
+    """(text, agree) — what the gauges did around a restart: 'Vib 0.01 → 0.44 G, PIP 1086 → 932 psi'.
+    agree: True = vibration back AND (PIP dropped or Pd rose), False = they did not, None = no working gauges."""
+    end = sd["end"]
+    a = [r for r in rows if max(sd["start"], end - 20 * MIN) <= r["t"] < end]
+    b = [r for r in rows if end + 5 * MIN <= r["t"] <= end + 30 * MIN]
+    v0, v1 = _median([r["vx"] for r in a]), _median([r["vx"] for r in b])
+    last = lambda k: next((r[k] for r in reversed(a) if r[k] is not None), None)  # noqa: E731
+    p0, d0 = last("pip"), last("pd")
+    p1 = min((r["pip"] for r in b if r["pip"] is not None), default=None)
+    d1 = max((r["pd"] for r in b if r["pd"] is not None), default=None)
+    if v1 is None or (p1 is None and d1 is None) or (p0 is None and d0 is None):
+        return "", None
+    drop = p0 is not None and p1 is not None and p0 - p1 >= L["attempt_pip_fall_psi"]
+    rise = d0 is not None and d1 is not None and d1 - d0 >= L["attempt_pd_rise_psi"]
+    out = ["Vib " + (f"{v0:.2f} → " if v0 is not None else "") + f"{v1:.2f} G"]
+    if p0 is not None and p1 is not None and (drop or not rise):
+        out.append(f"PIP {p0:.0f} → {p1:.0f} psi")
+    if rise:
+        out.append(f"Pd {d0:.0f} → {d1:.0f} psi")
+    return ", ".join(out), bool(v1 > L["vib_stop_g"] and (drop or rise))
 
 
 def _notes(rows, sd, L):
@@ -466,15 +630,17 @@ def shutdown_events(well, df, ts, now, limits=None):
         if not sd["ongoing"] and (sd["end"] - sd["start"]).total_seconds() < L["min_stop_sec"] and not sd["attempts"]:
             continue
         spin, abnormal = _notes(rows, sd, L)
+        evidence, agree = ("", None) if sd["ongoing"] else _evidence(rows, sd, L)
         hi = max(sd["start"], sd["seen"]) + pd.Timedelta(minutes=15)
         hours = round((sd["end"] - sd["start"]).total_seconds() / 3600, 2)
         out["events"].append({
             "well": well, "start": _fmt(sd["start"]), "end": "" if sd["ongoing"] else _fmt(sd["end"]),
             "ongoing": sd["ongoing"], "hours": hours, "method": sd["method"],
-            "reason": _reason(rows, sd["start"], hi if sd["ongoing"] else min(hi, sd["end"])),
+            "reason": _reason(rows, sd["start"], hi if sd["ongoing"] else min(hi, sd["end"])) or sd["own_reason"] or "",
             "from_start": sd["start"] - t0 <= pd.Timedelta(minutes=5),
             "data_end": _fmt(t_end) if sd["ongoing"] else "",
             "long": sd["ongoing"] and hours >= L["long_stop_h"],
+            "evidence": evidence, "gauges_agree": agree, "restart_by": sd["restart_by"],
             "short_run_min": sd["short_run_min"], "backspin": spin, "abnormal": abnormal,
             "power_missed": bool(sd["power_missed"]),
             "attempts": [{**a, "start": _fmt(a["start"]), "end": _fmt(a["end"]) if a["end"] is not None else ""}

@@ -1,6 +1,7 @@
 """Turn an analyze() result into: a Telegram summary, an HTML email body and an Excel workbook."""
 import html
 import os
+import re
 import sys
 
 from datetime import datetime, timedelta
@@ -77,7 +78,7 @@ SECTIONS = {
     "pipvib": ("↕️", "PIP and vibration start/stop changes", "blue", ""),
     "chronic": ("🧰", "Long-standing gauge problems (whole period)", "grey", "long-standing"),
 }
-CHART_SECTIONS = ("comms", "gaps", "lost", "nopower", "changes")   # plus every well with restart attempts
+CHART_SECTIONS = ("comms", "gaps", "lost", "nopower", "changes")   # plus every well that stopped or restarted
 CODE_COLOR = {"stopped": "red", "restarting": "yellow", "running": "green", "nodata": "dark", "missing": "dark", "unknown": "grey"}
 CODE_ORDER = {"stopped": 0, "restarting": 1, "nodata": 2, "missing": 3, "unknown": 4, "running": 5}
 
@@ -175,6 +176,10 @@ def _story(w, events, r, t, new, last_reason="", restarting=False):
             txt = f"▶️ {t(x['end'])} restarted — was down {dur(x['hours'])}"
             if x.get("short_run_min"):
                 txt += f" · ⚠️ short run ({x['short_run_min']} min)"
+            if x.get("gauges_agree"):
+                txt += f" · confirmed: {x['evidence']}"
+            elif x.get("gauges_agree") is False:
+                txt += f" · ⚠️ gauges do not confirm it: {x['evidence']}"
             if x.get("abnormal"):
                 txt += f" · ⚠️ abnormal restart: {x['abnormal']}"
             out.append((x["end"], txt, k_new))
@@ -200,9 +205,9 @@ def sections(r):
     def isnew(sec, items):
         return any(key_of(sec, x, r) in new for x in items)
 
-    def add(sec, well, time="", summary="", lines=(), is_new=False, last=False):
+    def add(sec, well, time="", summary="", lines=(), is_new=False, last=False, items=()):
         n = now.get(well)
-        S[sec].append({"well": well, "time": time or "", "summary": summary, "lines": list(lines), "new": bool(is_new),
+        S[sec].append({"well": well, "time": time or "", "items": list(items), "summary": summary, "lines": list(lines), "new": bool(is_new),
                        "status": n or {}, "badge": badge(n, t), "chart": charts.get(well, ""),
                        "last": values.get(well, "") if last else ""})
 
@@ -263,13 +268,13 @@ def sections(r):
         f = fmt([v for x in xs for v in (x["start"], x["end"])])
         add("gaps", w, max(x["end"] for x in xs), "",
             [f"{f(x['start'])} → {f(x['end'])} no data ({dur(x['hours'])})" for x in sorted(xs, key=lambda x: x["start"])],
-            isnew("outages", xs), True)
+            isnew("outages", xs), True, xs)
     for w, xs in _group([x for x in r["lost"] if not (x["well"] in stopped and x["tag"] in POWER_TAGS)],
                         lambda x: x["well"]).items():
         f = fmt([x["last_seen"] for x in xs])
         add("lost", w, max(x["last_seen"] for x in xs), "",
             [f"{f(x['last_seen'])} last {x['tag']} reading" + (f": {x['value']} {x['unit']}" if x.get("value") else "")
-             for x in sorted(xs, key=lambda x: x["last_seen"])], isnew("lost", xs), True)
+             for x in sorted(xs, key=lambda x: x["last_seen"])], isnew("lost", xs), True, xs)
 
     # ---- sudden changes: hide what a stop/start already explains, and Output Amps when Motor Amps is shown
     stop_wells = set(stopped) | {x["well"] for x in r["events"]} | set(by_well)
@@ -289,11 +294,12 @@ def sections(r):
             lines.append(f"{f(x['time'])} {x['tag']} {x['before']} → {x['after']} {x['unit']} ({x['delta']})"
                          + (f" → {v}" + (f" ({x['trend_now']})" if x.get("trend_now") else "") if v else ""))
         if keep:
-            add("nopower" if w in no_power else "changes", w, max(x["time"] for x in keep), "", lines, isnew("changes", keep))
+            add("nopower" if w in no_power else "changes", w, max(x["time"] for x in keep), "", lines,
+                isnew("changes", keep), items=sorted(keep, key=lambda x: x["time"]))
     for w, xs in _group(r.get("trends", []), lambda x: x["well"]).items():
         lines = [f"{x['kind']}: {x['detail']}" + (f" → {value_now(x)}" if value_now(x) else "")
                  for x in sorted(xs, key=lambda x: x.get("time") or "9999")]
-        add("trends", w, max((x.get("time") or "" for x in xs), default=""), "", lines, isnew("trends", xs))
+        add("trends", w, max((x.get("time") or "" for x in xs), default=""), "", lines, isnew("trends", xs), items=xs)
 
     # ---- gauges: recent problems in detail, whole-period ones on one line per well
     chronic = {}
@@ -310,13 +316,13 @@ def sections(r):
         tags = {x["tag"] for x in xs}
         since = min(x["since"] for x in xs)
         add("zero", w, since, "", [f"since {t(since)}: " + ("all downhole gauges" if tags >= ALL_GAUGES
-                                                            else ", ".join(x["tag"] for x in xs))], isnew("zero", xs))
+                                                            else ", ".join(x["tag"] for x in xs))], isnew("zero", xs), items=xs)
     for w, xs in _group([x for x in r.get("frozen", []) if not x["whole_window"]], lambda x: x["well"]).items():
         xs = sorted(xs, key=lambda x: x["since"])
         f = fmt([x["since"] for x in xs])
         add("frozen", w, xs[-1]["since"], "",
             [f"since {f(x['since'])} ({x['hours']:g} h): {x['tag']} stuck at {x['value']} {x['unit']}"
-             + (" (sensor fault value)" if x.get("fault") else "") for x in xs], isnew("frozen", xs))
+             + (" (sensor fault value)" if x.get("fault") else "") for x in xs], isnew("frozen", xs), items=xs)
     for w in chronic:
         add("chronic", w, "", " · ".join(chronic[w]), [],
             isnew("zero", [x for x in r["zero"] if x["well"] == w and x["whole_window"]])
@@ -325,10 +331,10 @@ def sections(r):
     # ---- shift-sds tables, only for wells the shutdown sections do not already cover
     for w, xs in _group([x for x in r["sd"] if x[0] not in by_well], lambda x: x[0]).items():
         f = fmt([x[2] for x in xs])
-        add("sd", w, str(xs[-1][2]), "", [f"{f(x[2])}  {str(x[3]).lstrip(chr(39))}" for x in xs], isnew("sd", xs))
+        add("sd", w, str(xs[-1][2]), "", [f"{f(x[2])}  {str(x[3]).lstrip(chr(39))}" for x in xs], isnew("sd", xs), items=xs)
     for w, xs in _group(r["dt"], lambda x: x[0]).items():
         f = fmt([x[2] for x in xs])
-        add("dt", w, str(xs[-1][2]), "", [f"{f(x[2])}  {x[3]:g}" for x in xs], isnew("dt", xs))
+        add("dt", w, str(xs[-1][2]), "", [f"{f(x[2])}  {x[3]:g}" for x in xs], isnew("dt", xs), items=xs)
     for x in r["sensor"]:
         if x[0] not in by_well:
             add("sensor", x[0], str(x[1]), "", [f"{t(x[1])} – {t(x[2])}: PIP {x[3]}", f"Motor temp {x[4]}",
@@ -348,17 +354,10 @@ def sections(r):
 
 
 def chart_wells(r):
-    """Wells that get a 1-day ProductionLink chart: restart attempts, no data, gaps, readings lost, changes."""
+    """Wells that get a 1-day ProductionLink chart: stopped or restarted, restart attempts, no data, gaps, readings
+    lost, sudden changes."""
     secs = dict(sections(r))
-    tried = {e["well"] for e in r.get("shutdowns", []) if e.get("attempts")}
-    out = [x["well"] for s in ("stopped", "restarted") for x in secs.get(s, []) if x["well"] in tried]
-    out += [x["well"] for s in CHART_SECTIONS for x in secs.get(s, [])]
-    return list(dict.fromkeys(out))
-
-
-def _header(r):
-    w = r.get("window") or ("", "")
-    return f"Khalda ESP monitor — {nice(r['generated'])}", f"Data {nice(w[0])} → {nice(w[1])}"
+    return list(dict.fromkeys(x["well"] for s in ("stopped", "restarted", *CHART_SECTIONS) for x in secs.get(s, [])))
 
 
 def glance(r, secs=None):
@@ -373,51 +372,292 @@ def glance(r, secs=None):
     return " · ".join(out)
 
 
-def new_count(r, secs=None):
-    """How many rows of the report are new (what the reader sees marked NEW)."""
-    return sum(x["new"] for _, rows in (secs if secs is not None else sections(r)) for x in rows)
+# ----------------------------------------------------------------------------------- one card per well
+# group id -> (Telegram dot, title, bar color, tile color, tile label)
+GROUPS = {
+    "stopped": ("🔴", "Stopped now", "C62828", "FBE3E4", "stopped now"),
+    "restarted": ("🟢", "Was down, running now", "2E7D32", "E2F3E5", "restarted"),
+    "nodata": ("⚫", "No data", "455A64", "E3E7EA", "no data"),
+    "look": ("🟠", "Needs a look", "E07B00", "FFEBD6", "need a look"),
+    "trends": ("📈", "Slow trends", "1565C0", "E3ECF8", "slow trends"),
+}
+MAX_TRIES_SHOWN = 3
 
 
-def _counts(r, secs):
-    return new_count(r, secs), len({x["well"] for _, rows in secs for x in rows}), len(r["wells"])
+def _status_text(n, t, ref):
+    """The badge without its symbol, plus how long the well has been down."""
+    s = badge(n, t)
+    s = s.split(" ", 1)[1] if s else ""
+    a = _dt(n.get("since")) if (n or {}).get("code") == "stopped" else None
+    if a and ref and ref > a:
+        head, sep, rest = s.partition(",")
+        s = f"{head} ({dur((ref - a).total_seconds() / 3600)}{'+' if n.get('from_start') else ''}){sep}{rest}"
+    return s
 
 
-def _charts_note(r):
-    bad = r.get("charts_failed") or {}
-    return "📷 Charts not captured: " + "; ".join(f"{w} ({why})" for w, why in bad.items()) if bad else ""
+def _reason_text(x, last_reason=""):
+    reason = x["reason"] if x["reason"] and not x["reason"].startswith("vibration ≈ 0") else ""
+    if not reason and x["ongoing"] and last_reason and not last_reason.startswith("vibration ≈ 0"):
+        reason = last_reason
+    return f"code {reason}" if reason.isdigit() else reason
+
+
+def _down_events(events, last_reason="", still_down=False):
+    """[(time, text)] for one well's stops, failed attempts and restarts. still_down: the last restart did not count."""
+    out = []
+    for i, x in enumerate(sorted(events, key=lambda e: e["start"])):
+        verb = "Already stopped" if x.get("from_start") else "Stopped again" if i else "Stopped"
+        why = _reason_text(x, last_reason) or "no reason logged"
+        if x["method"] == "vibration + PIP":
+            why += " (seen on the gauges" + (", power data did not show it)" if x.get("power_missed") else ")")
+        out.append((x["start"], f"{verb} — {why}"))
+        if x.get("backspin"):
+            out.append((x["backspin"], "Backspin seen"))
+        tries = [a for a in x.get("attempts", []) if a["end"]]
+        if len(tries) > MAX_TRIES_SHOWN:
+            why = next((a["reason"] for a in reversed(tries) if a["reason"]), "")
+            out.append((tries[0]["start"], ("until", len(tries), tries[-1]["start"], why)))
+        else:
+            for a in tries:
+                out.append((a["start"], "Restart attempt failed" + (f" after {a['minutes']} min" if a["minutes"] else "")
+                            + (f" — {a['reason']}" if a["reason"] else "")))
+        for a in x.get("attempts", []):
+            if not a["end"]:
+                out.append((a["start"], "Running again (too early to confirm)"))
+        if not x["ongoing"] and still_down and x["end"] == max(e["end"] for e in events):
+            out.append((x["end"], "The drive showed a run, but it is not confirmed (no amps, no gauges): still counted as stopped"))
+        elif not x["ongoing"]:
+            seen = x.get("restart_by") == "vibration + PIP"
+            txt = f"Restarted after {dur(x['hours'])}"
+            if x.get("short_run_min"):
+                txt += f", ran only {x['short_run_min']} min"
+            if x.get("gauges_agree"):
+                txt += f" — {x['evidence']}"
+            elif seen:
+                txt += " — vibration back and PIP / Pd moved"
+            elif x.get("gauges_agree") is False:
+                txt += f" — power data only, the gauges do NOT confirm it ({x['evidence']})"
+            elif "gauges_agree" in x:
+                txt += " — power data only (no gauge readings to compare)"
+            if x.get("abnormal"):
+                txt += f" · abnormal: {x['abnormal']}"
+            out.append((x["end"], txt))
+    return out
+
+
+def cards(r):
+    """[(group id, [card])]: every well once, in its most important group, with everything that happened to it in time
+    order. Cards are newest first. Card: well, status (dict), text (status in words), new, chart, lines, last, time."""
+    new = set(r.get("new_keys") or [])
+    ref = _dt(r.get("generated"))
+    now = status_now(r)
+    secs = dict(sections(r))
+    values = {w["well"]: w.get("values", "") for w in r["wells"]}
+    downs = _group(r.get("shutdowns", []), lambda x: x["well"])
+    why = {x["well"]: x["reason"] for x in r["stopped"]}
+    ev, fresh = {}, {}
+
+    def put(w, time, text, is_new=False):
+        ev.setdefault(w, []).append((str(time or "").replace("T", " ")[:16], text))
+        fresh[w] = fresh.get(w, False) or bool(is_new)
+
+    for sec in ("stopped", "restarted", "missing", "comms"):
+        for x in secs.get(sec, []):
+            fresh[x["well"]] = fresh.get(x["well"], False) or x["new"]
+            ev.setdefault(x["well"], [])
+    for w, xs in downs.items():
+        n, end = now.get(w) or {}, max(x["end"] for x in xs)
+        still = n.get("code") == "stopped" and not any(x["ongoing"] for x in xs) and str(n.get("since") or "") <= end
+        for time, text in _down_events(xs, why.get(w, ""), still):
+            put(w, time, text)
+    for x in r["stopped"]:
+        if x["well"] not in downs:
+            put(x["well"], x["since"], f"Stopped — {x['reason'] or 'no reason logged'}")
+        elif not any(e["ongoing"] for e in downs[x["well"]]) and x["since"] > max(e["end"] for e in downs[x["well"]]):
+            put(x["well"], x["since"], f"Stopped again — {x['reason'] or 'no reason logged'}")
+    for w, k in (r.get("frequent_trips") or {}).items():
+        if w in downs:
+            put(w, "", f"Frequent trips: {k} in this period")
+    for w in r.get("power_suspect") or []:
+        if w in downs:
+            put(w, "", "The power data did not show a stop that the gauges showed")
+    for x in secs.get("sd", []):
+        for g in x["items"]:
+            v = re.sub(r"\.0$", "", str(g[3]).lstrip("'"))
+            if v != "0":                              # 0 = no reason
+                put(x["well"], g[2], f"Shutdown reason logged: {'code ' if v.isdigit() else ''}{v}", x["new"])
+    for x in secs.get("dt", []):
+        for g in x["items"]:
+            put(x["well"], g[2], f"Downtime indicator changed to {g[3]:g}", x["new"])
+    for x in r["comms_lost"]:
+        if x["last_seen"]:
+            put(x["well"], x["last_seen"], "Last data received")
+        else:
+            put(x["well"], "", "No readings in the whole period")
+    for x in secs.get("missing", []):
+        put(x["well"], "", "No file in the ProductionLink export", x["new"])
+    for x in secs.get("gaps", []):
+        for g in x["items"]:
+            put(x["well"], g["start"], ("gap", dur(g["hours"]), g["end"]), x["new"])
+    for x in secs.get("lost", []):
+        spell = []
+        for g in sorted(x["items"], key=lambda g: g["last_seen"]) + [None]:
+            if spell and (g is None or _dt(g["last_seen"]) - _dt(spell[0]["last_seen"]) > timedelta(minutes=5)):
+                put(x["well"], spell[0]["last_seen"], "Readings lost. Last values: " + ", ".join(
+                    s["tag"] + (f" {s['value']} {s['unit']}" if s.get("value") else "") for s in spell), x["new"])
+                spell = []
+            if g:
+                spell.append(g)
+    for sec in ("changes", "nopower"):
+        for x in secs.get(sec, []):
+            for g in x["items"]:
+                txt = f"{g['tag']} {g['before']} → {g['after']} {g['unit']}"
+                if g.get("last"):
+                    seen = _dt(g.get("last_time"))
+                    old = ref and seen and ref - seen > timedelta(minutes=45)
+                    txt += f", {'last' if old else 'now'} {g['last']} {g['unit']}" + (
+                        f" ({g['trend_now']})" if g.get("trend_now") else "")
+                put(x["well"], g["time"], txt, x["new"])
+    for x in secs.get("zero", []):
+        tags = {g["tag"] for g in x["items"]}
+        put(x["well"], x["time"], "Reads 0: " + ("all downhole gauges" if tags >= ALL_GAUGES else
+                                                 ", ".join(g["tag"] for g in x["items"])), x["new"])
+    for x in secs.get("frozen", []):
+        for g in x["items"]:
+            put(x["well"], g["since"], f"{g['tag']} stuck at {g['value']} {g['unit']} for {g['hours']:g} h"
+                + (" (sensor fault value)" if g.get("fault") else ""), x["new"])
+    for sec in ("sensor", "pipvib"):
+        for x in secs.get(sec, []):
+            put(x["well"], x["time"], " · ".join(re.sub(r"^\d\d:\d\d (– \S+: )?", "", d) for d in x["lines"]), x["new"])
+    trend = {}
+    for x in secs.get("trends", []):
+        if (now.get(x["well"]) or {}).get("code") in ("stopped", "nodata", "missing"):
+            continue                                  # the stop already explains it; it stays in the Excel file
+        for g in x["items"]:
+            if x["well"] in downs and g["kind"] in ("PIP rising", "PIP dropped"):
+                continue                              # the stop or restart moved the PIP
+            tail = f", now {g['last']}" if g.get("last") else ""
+            trend.setdefault(x["well"], []).append(f"{g['kind']}: {g['detail']}{tail}")
+        if x["well"] in ev:
+            fresh[x["well"]] = fresh.get(x["well"], False) or x["new"]
+        else:
+            fresh[x["well"]] = x["new"]
+
+    charts = r.get("charts") or {}
+    G = {g: [] for g in GROUPS}
+    for w in list(dict.fromkeys([*ev, *trend])):
+        n = now.get(w) or {}
+        code = n.get("code")
+        g = "stopped" if code == "stopped" else "nodata" if code in ("nodata", "missing") else \
+            "restarted" if w in downs and code in ("running", "restarting") else "look" if ev.get(w) else "trends"
+        items = [x for _, x in sorted(enumerate(ev.get(w, [])), key=lambda kv: (kv[1][0], kv[0]))]
+        days = {d.date() for d in (_dt(x[0]) for x in items) if d}
+        t = nice if ref and days - {ref.date()} else (lambda x: _short(x, ref))
+        lines = []
+        for time, text in items:
+            if isinstance(text, tuple) and text[0] == "gap":
+                text = f"No data for {text[1]}, back at {t(text[2])}"
+            elif isinstance(text, tuple):
+                text = f"{text[1]} failed restart attempts until {t(text[2])}" + (f" — last: {text[3]}" if text[3] else "")
+            lines.append((t(time) if time else "", text))
+        lines += [("", x) for x in trend.get(w, [])]
+        last = items[-1][0] if items else ""
+        time = {"stopped": n.get("since"), "restarted": n.get("restarted") or n.get("since"),
+                "nodata": n.get("no_data_since")}.get(g) or last
+        G[g].append({"well": w, "status": n, "text": _status_text(n, lambda x: _short(x, ref), ref),
+                     "new": fresh.get(w, False), "chart": charts.get(w, ""), "lines": lines,
+                     "last": "" if code == "missing" else values.get(w, ""), "time": str(time or "")})
+    for rows in G.values():
+        rows.sort(key=lambda x: x["well"].upper())
+        rows.sort(key=lambda x: x["time"].replace("T", " "), reverse=True)
+    return [(g, rows) for g, rows in G.items() if rows]
+
+
+def long_standing(r):
+    """[(problem, 'WELL, WELL (STOPPED), ...')] — gauge problems that last the whole period, one line per problem."""
+    now = status_now(r)
+    mark = {"stopped": " (STOPPED)", "nodata": " (NO DATA)"}
+    out = {}
+
+    def put(what, w):
+        name = w + mark.get((now.get(w) or {}).get("code"), "")
+        if name not in out.setdefault(what, []):
+            out[what].append(name)
+    for w, xs in _group([x for x in r["zero"] if x["whole_window"]], lambda x: x["well"]).items():
+        tags = [x["tag"] for x in xs]
+        put("All downhole gauges read 0" if set(tags) >= ALL_GAUGES else f"{', '.join(tags)} read{'s' if len(tags) == 1 else ''} 0", w)
+    for x in r.get("frozen", []):
+        if x["whole_window"]:
+            put(f"{x['tag']} stuck at {x['value']} {x['unit']}" + (" (sensor fault value)" if x.get("fault") else ""), x["well"])
+    for w in r.get("unjudged", []):
+        put("No power data and no running vibration, so running or stopped cannot be told", w)
+    return [(k, ", ".join(v)) for k, v in sorted(out.items(), key=lambda kv: -len(kv[1]))]
+
+
+def new_count(r):
+    """How many wells of the report carry something new."""
+    return sum(x["new"] for _, rows in cards(r) for x in rows)
+
+
+def _failed_charts(r):
+    by = {}
+    for w, why in (r.get("charts_failed") or {}).items():
+        by.setdefault(why, []).append(w)
+    return "Charts not captured: " + "; ".join(f"{', '.join(ws)} ({why})" for why, ws in by.items()) if by else ""
+
+
+def _header(r):
+    w = r.get("window") or ("", "")
+    return f"Khalda ESP monitor — {nice(r['generated'])}", f"Data {nice(w[0])} → {nice(w[1])}"
+
+
+def _quote(lines, expandable=False, limit=3000):
+    """Lines in Telegram quote blocks, each short enough to stay whole when the message is split."""
+    out, cur = [], []
+    for x in lines:
+        if cur and sum(len(y) + 1 for y in cur) + len(x) > limit:
+            out.append(cur)
+            cur = []
+        cur.append(x[:limit])
+    if cur:
+        out.append(cur)
+    tag = "<blockquote expandable>" if expandable else "<blockquote>"
+    return [tag + "\n".join(c) + "</blockquote>" for c in out]
 
 
 def to_telegram(r):
-    """The full Telegram summary (HTML). Use split_message() to send it in parts of <= 3800 chars."""
+    """The Telegram summary (HTML): one block per well, details in quote blocks. Send it with split_message()."""
     e = html.escape
     title, win = _header(r)
-    secs = sections(r)
-    n_new, n_flag, n_all = _counts(r, secs)
-    head = [f"<b>🛢 {e(title)}</b>", e(win)]
-    if not secs:
-        head.append(f"✅ No issues found on {n_all} wells.")
-        return "\n".join(head)
-    head.append((f"{NEW} {n_new} new since the last report" if n_new else "Nothing new since the last report")
-                + f" · {n_flag} of {n_all} wells flagged · newest first")
-    head.append(glance(r, secs))
+    G, chronic = cards(r), long_standing(r)
+    n_new = sum(x["new"] for _, rows in G for x in rows)
+    head = [f"<b>🛢 {e(title)}</b>", f"{e(win)} · {len(r['wells'])} wells"]
+    if not G and not chronic:
+        return "\n".join(head + ["✅ No issues found."])
+    head += [f"{GROUPS[g][0]} <b>{len(rows)}</b> {GROUPS[g][4]}" for g, rows in G]
+    head.append(f"{NEW} <b>{n_new}</b> with something new" if n_new else "Nothing new since the last report")
     blocks = ["\n".join(head)]
-    for sec, rows in secs:
-        emoji, name = SECTIONS[sec][:2]
-        lines = [f"<b>{emoji} {e(name)} ({len(rows)})</b>"]
-        if sec == "missing":
-            lines.append(", ".join(f"<b>{e(x['well'])}</b>{' ' + NEW if x['new'] else ''}" for x in rows))
-        else:
-            for x in rows:
-                lines.append(f"• <b>{e(x['well'])}</b>{' ' + NEW if x['new'] else ''}"
-                             + (f" — {e(x['badge'])}" if x["badge"] else "") + (" 📷" if x["chart"] else "")
-                             + (f" — {e(x['summary'])}" if x["summary"] else ""))
-                lines += [f"      {e(d)}" for d in x["lines"]]
-                if x["last"]:
-                    lines.append(f"      Latest: {e(x['last'])}")
-        blocks.append("\n".join(lines))
-    if _charts_note(r):
-        blocks.append(e(_charts_note(r)))
-    blocks.append(f"✅ {max(n_all - n_flag, 0)} of {n_all} wells with nothing to flag.")
+    for g, rows in G:
+        dot, name = GROUPS[g][:2]
+        top = f"<b>{dot} {e(name).upper()} ({len(rows)})</b>"
+        if g == "trends":
+            text = [f"<b>{e(x['well'])}</b>{' ' + NEW if x['new'] else ''} — " + e("; ".join(d for _, d in x["lines"])) for x in rows]
+            quotes = _quote(text, True)
+            blocks += [top + "\n" + quotes[0]] + quotes[1:]
+            continue
+        for i, x in enumerate(rows):
+            body = [(f"<b>{e(t)}</b> " if t else "") + e(d) for t, d in x["lines"]]
+            if x["last"] and g in ("stopped", "restarted"):
+                body.append(f"<i>Now: {e(x['last'])}</i>")
+            quotes = _quote(body) or [""]
+            line = f"{dot} <b>{e(x['well'])}</b>{' ' + NEW if x['new'] else ''}{' 📷' if x['chart'] else ''}\n{e(x['text'])}"
+            blocks.append((top + "\n\n" if i == 0 else "") + line + "\n" + quotes[0])
+            blocks += quotes[1:]
+    if chronic:
+        quotes = _quote([f"<b>{e(k)}:</b> {e(v)}" for k, v in chronic], True)
+        blocks += ["<b>🧰 LONG-STANDING GAUGE PROBLEMS</b>\n" + quotes[0]] + quotes[1:]
+    if _failed_charts(r):
+        blocks.append("📷 " + e(_failed_charts(r)))
     return "\n\n".join(blocks)
 
 
@@ -456,67 +696,80 @@ def _all_wells(r):
     return sorted(rows, key=lambda x: (CODE_ORDER.get(x[1].get("code"), 4), x[0]["well"].upper()))
 
 
+FONT = "font-family:Segoe UI,Arial,sans-serif;"
+PAGE_W = 900
+
+
 def to_html(r):
-    """Email body. Styles are inline because mail programs drop style sheets."""
-    title, win = _header(r)
-    secs = sections(r)
-    n_new, n_flag, n_all = _counts(r, secs)
+    """Email body. Outlook draws it with Word: only tables with fixed widths, bgcolor and the font on every cell are safe
+    there, and symbols such as colored dots turn black, so color comes from the cells."""
     e = html.escape
-    ref = _dt(r.get("generated"))
-    td = "border:1px solid #d9dee3;padding:6px 8px;text-align:left;vertical-align:top;"
-    tag = lambda text, color: (f"<span style='background:#{COLORS[color]};padding:2px 6px;font-weight:600'>"  # noqa: E731
-                               f"{e(text)}</span>") if text else ""
-    table = "<table cellspacing='0' style='border-collapse:collapse;width:100%;max-width:1000px;table-layout:fixed;font-size:13px'>"
-    width = {"Time": 95, "Well and status now": 230, "Latest values": 210, "Well": 150, "Status now": 330}
-    th = lambda *names: "<tr>" + "".join(  # noqa: E731
-        f"<th style='{td}background:#f3f5f7" + (f";width:{width[x]}px" if x in width and x != names[-1] or x == "Latest values" and len(names) > 3
-                                                 else "") + f"'>{x}</th>" for x in names) + "</tr>"
-    parts = ["<html><body style='font-family:Segoe UI,Arial,sans-serif;color:#1f2933;font-size:14px'>",
-             f"<h1 style='font-size:20px;margin:0 0 6px'>🛢 {e(title)}</h1><p style='margin:0 0 10px'>{e(win)}<br>"
-             f"{n_new} new item(s) since the last report · {n_flag} of {n_all} wells flagged<br>"
-             f"<b>{e(glance(r, secs))}</b></p>",
-             "".join(f"<p style='margin:0 0 10px;padding:6px 8px;background:#{COLORS['orange']}'>⚠️ {e(x)}</p>"
-                     for x in r.get("warnings") or []),
-             "<p style='margin:0 0 6px;color:#52606d'>Newest first in every table. Inside a well, events run from oldest "
-             "to newest. The status under each well name is its state at the end of the data."
-             + (" 📷 = 1-day chart attached to this email." if r.get("charts") else "") + "</p>"]
-    if not secs:
-        parts.append("<p>✅ No issues found.</p>")
-    for sec, rows in secs:
-        emoji, name, color, _ = SECTIONS[sec]
-        parts.append(f"<h2 style='font-size:16px;margin:20px 0 6px;padding:6px 8px;background:#{COLORS[color]};"
-                     f"max-width:984px'>{emoji} {e(name)} ({len(rows)})</h2>")
-        if sec == "missing":
-            parts.append("<p style='margin:4px 8px'>" + ", ".join(
-                f"<b>{e(x['well'])}</b>" + (" " + tag("NEW", "new") if x["new"] else "") for x in rows) + "</p>")
-            continue
-        last = any(x["last"] for x in rows)
-        timed = sec != "chronic"
-        parts.append(table + th(*(["Time"] if timed else []), "Well and status now", "What happened",
-                                *(["Latest values"] if last else [])))
+    title, win = _header(r)
+    G, chronic = cards(r), long_standing(r)
+    n_new = sum(x["new"] for _, rows in G for x in rows)
+    line = "border-bottom:1px solid #D9DEE3;"
+
+    def td(text, width="", style="", bg="", size=13, color="1F2933"):
+        return (f"<td valign='top' align='left'" + (f" width='{width}'" if width else "") + (f" bgcolor='#{bg}'" if bg else "")
+                + f" style='{FONT}font-size:{size}px;line-height:1.45;color:#{color};padding:8px 10px;"
+                + f"{style}'>{text}</td>")
+
+    def table(rows, cols=(PAGE_W,)):
+        grid = "<colgroup>" + "".join(f"<col width='{c}' style='width:{c}px'>" for c in cols) + "</colgroup>"
+        return (f"<table cellpadding='0' cellspacing='0' border='0' width='{PAGE_W}' style='width:{PAGE_W}px;"
+                f"border-collapse:collapse;table-layout:fixed'>{grid}{''.join(rows)}</table>")
+
+    gap = "<p style='margin:0;font-size:10px;line-height:14px'>&nbsp;</p>"
+    out = ["<html><head><meta charset='utf-8'></head><body style='margin:12px;background:#FFFFFF'>",
+           table(["<tr>" + td(f"<b style='font-size:20px'>{e(title)}</b><br><span style='color:#52606D'>{e(win)} &nbsp;|&nbsp; "
+                              f"{len(r['wells'])} wells</span>", PAGE_W, "padding-left:0;") + "</tr>"])]
+    for x in r.get("warnings") or []:
+        out.append(table(["<tr>" + td(f"<b>Warning:</b> {e(x)}", PAGE_W, bg="FFEBD6") + "</tr>"]))
+    if not G and not chronic:
+        return "".join(out + [table(["<tr>" + td("<b>No issues found.</b>", PAGE_W, bg="E2F3E5") + "</tr>"]), "</body></html>"])
+
+    n = {g: len(rows) for g, rows in G}
+    tiles = [(n.get(g, 0), GROUPS[g][4], GROUPS[g][3], GROUPS[g][2]) for g in GROUPS] + [(n_new, "with something new", "FFF4C2", "8A6D00")]
+    w = PAGE_W // len(tiles)
+    out.append(table(["<tr>" + "".join(
+        td(f"<b style='font-size:22px;color:#{c}'>{k}</b><br>{e(label)}", w, "border-right:4px solid #FFFFFF;", bg, 12)
+        for k, label, bg, c in tiles) + "</tr>"], [w] * len(tiles)))
+    out.append(table(["<tr>" + td("Each well appears once. Wells are newest first; inside a well, events run from oldest to newest."
+                                  + (" Charts (ProductionLink 1 D view) are attached for the wells marked <b>chart attached</b>."
+                                     if r.get("charts") else ""), PAGE_W, "padding-left:0;", size=12, color="52606D") + "</tr>"]))
+    for g, rows in G:
+        _, name, bar, tint, _ = GROUPS[g]
+        body = [f"<tr><td colspan='3' bgcolor='#{bar}' style='{FONT}font-size:15px;color:#FFFFFF;padding:7px 10px'>"
+                f"<b>{e(name)} ({len(rows)})</b></td></tr>"]
         for x in rows:
-            text = "<br>".join(([f"<b>{e(x['summary'])}</b>" if x["lines"] else e(x["summary"])] if x["summary"] else [])
-                               + [e(d) for d in x["lines"]])
-            cells = [f"<td style='{td}white-space:nowrap'>{e(_short(x['time'], ref)) or '—'}</td>"] if timed else []
-            cells.append(f"<td style='{td}'><b>{e(x['well'])}</b>"
-                         + (" 📷" if x["chart"] else "") + (" " + tag("NEW", "new") if x["new"] else "")
-                         + f"<br>{tag(x['badge'], _badge_color(x['status']))}</td>")
-            cells.append(f"<td style='{td}'>{text}</td>")
-            if last:
-                cells.append(f"<td style='{td}'>{e(x['last'])}</td>")
-            parts.append("<tr>" + "".join(cells) + "</tr>")
-        parts.append("</table>")
-    if _charts_note(r):
-        parts.append(f"<p>{e(_charts_note(r))}</p>")
-    parts.append("<h2 style='font-size:16px;margin:20px 0 6px'>All wells</h2>" + table + th("Well", "Status now", "Latest values"))
-    why = {x["well"]: x["reason"] for x in r["stopped"]}
-    for w, n, b in _all_wells(r):
-        parts.append(f"<tr><td style='{td}'>{e(w['well'])}</td><td style='{td}'>{tag(b or w['status'], _badge_color(n))}"
-                     + (f"<br>{e(why[w['well']])}" if why.get(w["well"]) else "") + "</td>"
-                     f"<td style='{td}'>{e(w['values'])}</td></tr>")
-    parts.append("</table><p style='color:#6b7785'>Sent automatically by the ESP monitor bot. "
-                 "Use /monitor in Telegram to pause, run now or change settings.</p></body></html>")
-    return "".join(parts)
+            well = f"<b style='font-size:14px'>{e(x['well'])}</b>"
+            if x["new"]:
+                well += " &nbsp;<b style='color:#C62828'>NEW</b>"
+            well += f"<br><b style='font-size:12px;color:#{STATUS_INK.get(x['status'].get('code'), '6B4E00')}'>{e(x['text'])}</b>"
+            if x["chart"]:
+                well += "<br><span style='font-size:12px;color:#52606D'>chart attached</span>"
+            happened = "<br>".join((f"<b>{e(t)}</b>&nbsp; " if t else "") + e(d) for t, d in x["lines"])
+            vals = [v for v in x["last"].split(", ") if v]
+            latest = "<br>".join(e(" · ".join(vals[i:i + 2])) for i in range(0, len(vals), 2))
+            body.append("<tr>" + td(well, 220, line, tint) + td(happened, PAGE_W - 220 - 180, line)
+                        + td(latest, 180, line, size=12, color="52606D") + "</tr>")
+        out += [gap, table(body, (220, PAGE_W - 400, 180))]
+    if chronic:
+        body = [f"<tr><td colspan='2' bgcolor='#78858F' style='{FONT}font-size:15px;color:#FFFFFF;padding:7px 10px'>"
+                "<b>Long-standing gauge problems (whole period)</b></td></tr>"]
+        body += ["<tr>" + td(f"<b>{e(k)}</b>", 300, line, "ECEFF1", 12) + td(e(v), PAGE_W - 300, line, size=12) + "</tr>"
+                 for k, v in chronic]
+        out += [gap, table(body, (300, PAGE_W - 300))]
+    foot = ([e(_failed_charts(r))] if _failed_charts(r) else []) + [
+        "The Excel file has every well, all shutdowns and the full details. Send /monitor to the Telegram bot to pause, "
+        "run now or change settings."]
+    out += [gap, table(["<tr>" + td("<br>".join(foot), PAGE_W, "padding-left:0;", size=12, color="52606D") + "</tr>"]),
+            "</body></html>"]
+    return "".join(out)
+
+
+STATUS_INK = {"stopped": "C62828", "running": "2E7D32", "restarting": "8A6D00", "nodata": "37474F", "missing": "37474F",
+              "unknown": "6B4E00"}
 
 
 def _paint(cells, color):
@@ -553,30 +806,30 @@ def to_xlsx(r, path):
 
     ws = wb.create_sheet("Summary", 0)
     title, win = _header(r)
-    secs = sections(r)
+    secs, G = sections(r), cards(r)
     ws.append([title]); ws["A1"].font = Font(bold=True, size=13)
     ws.append([" · ".join([win] + [f"⚠️ {x}" for x in r.get("warnings") or []])]); ws.append([glance(r, secs) or "No issues found"])
     ws["A3"].font = bold
-    ws.append(["Section", "Time", "Well", "Status now", "What happened", "Latest values", "Chart attached", "New"])
+    ws.append(["Group", "Well", "Status now", "What happened (oldest to newest)", "Latest values", "Chart attached", "New"])
     for c in ws[4]:
         c.fill, c.font = head, bold
-    values = {w["well"]: w.get("values", "") for w in r["wells"]}
-    for sec, rows in secs:
-        _, name, color, _ = SECTIONS[sec]
+    tint = {"stopped": "red", "restarted": "green", "nodata": "dark", "look": "orange", "trends": "blue"}
+    for g, rows in G:
         for x in rows:
-            ws.append([name, nice(x["time"]), x["well"], x["badge"],
-                       "\n".join(([x["summary"]] if x["summary"] else []) + x["lines"]),
-                       values.get(x["well"], ""), x["chart"], "NEW" if x["new"] else ""])
+            ws.append([GROUPS[g][1], x["well"], x["text"], "\n".join(f"{t}  {d}" if t else d for t, d in x["lines"]),
+                       x["last"], x["chart"], "NEW" if x["new"] else ""])
             row = ws[ws.max_row]
-            _paint(row[:7], color)
-            _paint(row[3:4], _badge_color(x["status"]))
-            row[2].font = bold
+            _paint(row[:3], tint[g])
+            row[1].font = bold
             if x["new"]:
-                _paint(row[7:8], "new")
-                row[7].font = red_bold
-    if not secs:
+                _paint(row[6:7], "new")
+                row[6].font = red_bold
+    for k, v in long_standing(r):
+        ws.append(["Long-standing gauge problem", "", "", f"{k}: {v}"])
+        _paint(ws[ws.max_row][:3], "grey")
+    if not G and not long_standing(r):
         ws.append(["No issues found"])
-    _finish(ws, [30, 13, 17, 34, 80, 44, 22, 7], 4)
+    _finish(ws, [27, 17, 34, 90, 44, 22, 7], 4)
 
     wsd = wb.create_sheet("Shutdowns", 1)
     new = set(r.get("new_keys") or [])
@@ -607,6 +860,8 @@ def to_xlsx(r, path):
             notes.append(f"abnormal restart: {x['abnormal']}")
         if x.get("power_missed"):
             notes.append("power data did not show it")
+        if x.get("evidence"):
+            notes.append(("gauges confirm the restart: " if x.get("gauges_agree") else "gauges do NOT confirm the restart: ") + x["evidence"])
         if x["well"] in freq:
             notes.append(f"frequent trips ({freq[x['well']]})")
         reason = x["reason"] if x["reason"] and not x["reason"].startswith("vibration ≈ 0") else ""
@@ -636,5 +891,25 @@ def to_xlsx(r, path):
         ws2.append([w["well"], b or w["status"], w["values"], w["status"]])
         _paint(ws2[ws2.max_row][1:2], _badge_color(n))
     _finish(ws2, [18, 42, 60, 44])
+
+    wsx = wb.create_sheet("Details", 3)
+    wsx.append(["Section", "Time", "Well", "Status now", "What happened", "Latest values", "New"])
+    for c in wsx[1]:
+        c.fill, c.font = head, bold
+    values = {w["well"]: w.get("values", "") for w in r["wells"]}
+    for sec, rows in secs:
+        _, name, color, _ = SECTIONS[sec]
+        for x in rows:
+            wsx.append([name, nice(x["time"]), x["well"], x["badge"],
+                        "\n".join(([x["summary"]] if x["summary"] else []) + x["lines"]),
+                        values.get(x["well"], ""), "NEW" if x["new"] else ""])
+            row = wsx[wsx.max_row]
+            _paint(row[:6], color)
+            _paint(row[3:4], _badge_color(x["status"]))
+            row[2].font = bold
+            if x["new"]:
+                _paint(row[6:7], "new")
+                row[6].font = red_bold
+    _finish(wsx, [30, 13, 17, 34, 80, 44, 7])
     wb.save(path)
     return path

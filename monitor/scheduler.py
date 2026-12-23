@@ -7,6 +7,7 @@ import asyncio
 import html
 import os
 import shutil
+import time
 import traceback
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -91,7 +92,7 @@ def _where(err):
     return f"\n📍 {os.path.basename(f.filename)} line {f.lineno} ({f.name})"
 
 
-async def _send_telegram(bot, notify, text, xlsx, charts):
+async def _send_telegram(bot, notify, text, xlsx, charts, shot=None):
     for part in report.split_message(text):
         await bot.send_message(CHAT_ID, part, parse_mode="HTML")
     with open(xlsx, "rb") as f:
@@ -102,16 +103,23 @@ async def _send_telegram(bot, notify, text, xlsx, charts):
             media = []
             for well, path in items[i:i + 10]:
                 with open(path, "rb") as f:
-                    media.append((f.read(), f"{well} — last day"))
+                    media.append((f.read(), f"{well} — 1 D view"))
             if len(media) == 1:
                 await bot.send_photo(CHAT_ID, media[0][0], caption=media[0][1])
             else:
                 await bot.send_media_group(CHAT_ID, [InputMediaPhoto(d, caption=c) for d, c in media])
         except Exception as e:
             await notify(f"⚠️ Some charts could not be sent: {str(e)[:200]}")
+    if shot:
+        try:
+            with open(shot, "rb") as ph:
+                await bot.send_photo(CHAT_ID, ph, caption="📷 Several charts could not be taken. This is the "
+                                                          "ProductionLink page at the last failure.")
+        except Exception:
+            pass
 
 
-async def _deliver(bot, notify, r, text, xlsx, charts, subject):
+async def _deliver(bot, notify, r, text, xlsx, charts, subject, shot=None):
     """Send the report where the switches say. If the email cannot go out, Telegram gets it, so it is never lost."""
     st = state.load()                                # the switches may have been pressed during the run
     problem = ""
@@ -119,7 +127,7 @@ async def _deliver(bot, notify, r, text, xlsx, charts, subject):
     if st["email_on"]:
         if mailer.configured():
             try:
-                await asyncio.to_thread(mailer.send_email, subject, report.to_html(r), [xlsx, *charts.values()])
+                await asyncio.to_thread(mailer.send_email, subject, report.to_html(r), [xlsx, *charts.values(), *([shot] if shot else [])])
                 sent = True
                 await notify("📧 Email sent")
             except Exception as e:
@@ -132,7 +140,7 @@ async def _deliver(bot, notify, r, text, xlsx, charts, subject):
             await bot.send_message(CHAT_ID, problem + "\nSending this report here instead.")
     if st["telegram_on"] or not sent:
         try:
-            await _send_telegram(bot, notify, text, xlsx, charts)
+            await _send_telegram(bot, notify, text, xlsx, charts, shot)
         except Exception as e:
             if not sent:
                 raise
@@ -175,6 +183,7 @@ async def run_once(bot, reason="scheduled"):
 
             login_ui = B.LoginUI(bot, CHAT_ID)
             zip_path = None
+            clock = [time.monotonic()]                   # start, then the end of each step
             for attempt in (1, 2):
                 try:
                     if B.BROWSER_LOCK.locked():
@@ -189,10 +198,12 @@ async def run_once(bot, reason="scheduled"):
                     await notify(f"⚠️ Attempt 1 failed ({str(e)[:200]}); trying once more...")
                     await asyncio.sleep(30)
 
+            clock.append(time.monotonic())
             await notify("🔎 Analysing the export...")
             r = await asyncio.to_thread(A.analyze, zip_path, wells, {"keys": st["keys"]}, st["limits"], now())
             r["warnings"] = warns
-            charts = {}
+            clock.append(time.monotonic())
+            charts, shot = {}, None
             want = report.chart_wells(r) if st["charts_on"] else []
             if want:
                 await notify(f"📷 Taking 1-day charts of {len(want)} well(s)...")
@@ -202,6 +213,10 @@ async def run_once(bot, reason="scheduled"):
                     r["charts_failed"] = {w: str(e)[:120] for w in want}
                 r["charts"] = {w: os.path.basename(p) for w, p in charts.items()}
                 await notify(f"📷 {len(charts)} of {len(want)} charts ready")
+                page_pic = os.path.join(work, "charts_error.png")
+                if len(want) - len(charts) >= 3 and os.path.exists(page_pic):    # most likely the page changed: show it
+                    shot = page_pic
+            clock.append(time.monotonic())
             text = report.to_telegram(r)
             if warns:
                 text = "⚠️ " + html.escape(" ".join(warns)) + "\n\n" + text
@@ -210,14 +225,17 @@ async def run_once(bot, reason="scheduled"):
             n_new = report.new_count(r)
             subject = (f"Khalda ESP monitor {started:%d %b %H:%M} — "
                        + (f"{len(r['stopped'])} stopped, " if r["stopped"] else "")
-                       + (f"{n_new} new item(s)" if n_new else "no new items"))
-            await _deliver(bot, notify, r, text, xlsx, charts, subject)
+                       + (f"{n_new} with something new" if n_new else "nothing new"))
+            await _deliver(bot, notify, r, text, xlsx, charts, subject, shot)
 
+            mins = [(b - a) / 60 for a, b in zip(clock, clock[1:])]
+            took = (f"{(time.monotonic() - clock[0]) / 60:.1f} min: export {mins[0]:.1f}, analysis {mins[1]:.1f}, "
+                    f"charts {mins[2]:.1f}")
             st = state.load()       # settings may have changed while we ran
             st.update(last_run=started.isoformat(timespec="minutes"), keys=r["keys"],
-                      last_report_text=text, last_result=f"OK — {n_new} new item(s)")
+                      last_report_text=text, last_result=f"OK — {n_new} well(s) with something new ({took})")
             state.save(st)
-            await notify("✅ Done")
+            await notify(f"✅ Done in {took}")
         except Exception as e:
             kind = _kind(e)
             msg = str(e) or e.__class__.__name__

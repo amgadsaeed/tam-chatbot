@@ -143,7 +143,13 @@ def _changes(well, tag, s, limits):
     t = ep.abs().idxmax()
     b, a = float(before[t]), float(after[t])
     unit = "%" if tag in ("Motor Amps", "Output Amps") else UNITS[tag]
-    return {"well": well, "tag": tag, "time": _t(t - pd.Timedelta(minutes=25)),
+    # the time it started: first 5-min level past the middle between before and after, near the biggest deviation
+    near = s5[(s5.index >= t - pd.Timedelta(minutes=60)) & (s5.index <= t)].dropna()
+    mid = (a + b) / 2
+    back = near[(near < mid) if a > b else (near > mid)]
+    past = near if back.empty else near[near.index > back.index[-1]]
+    start = past.index[0] if len(past) else t - pd.Timedelta(minutes=25)
+    return {"well": well, "tag": tag, "time": _t(start),
             "before": _fmt(b, tag), "after": _fmt(a, tag), "unit": UNITS[tag],
             "delta": f"{float(ep[t]):+.0f}{unit}" if unit == "%" else f"{a - b:+.{2 if 'Vib' in tag else 0}f} {unit}",
             "direction": "up" if a > b else "down", "b": b, "a": a}
@@ -221,6 +227,17 @@ def _analyze_well(well, df, ts, now, limits):
         running = any(have[t].iloc[-1] > 1 for t in drive)
     elif running and drive and all(have[t].iloc[-1] <= 1 for t in drive):
         running = False
+
+    # The shutdown engine reads power data AND gauges in time order, so it knows the latest state. An old
+    # "Stopped" in Status-Motor must not win over a restart the gauges showed later (KHR-C201, 23 Dec).
+    info = SD.shutdown_events(well, df, ts, now, limits)
+    last_ev = info["events"][-1] if info["events"] else None
+    amps_after = last_ev and any(have[t].iloc[-1] > 5 and _t(have[t].index[-1]) >= last_ev["end"]
+                                 for t in ("Motor Amps", "Output Amps") if t in have)
+    if running is False and info["judged"] and last_ev and not last_ev["ongoing"] and \
+            (last_ev["restart_by"] == "vibration + PIP" or last_ev["gauges_agree"] or amps_after) and \
+            not (len(motor) and "run" in motor.iloc[-1].lower()):
+        running = True
 
     # motor stop/start events in the window
     if len(motor):
@@ -325,7 +342,6 @@ def _analyze_well(well, df, ts, now, limits):
     else:
         status = "No power data (Hz / amps)"
     # shutdowns / data gaps / trends with the dashboard's rules (vibration + PIP when there is no power data)
-    info = SD.shutdown_events(well, df, ts, now, limits)
     out["shutdowns"], out["outages"] = info["events"], info["outages"]
     out["unjudged"] = no_power and not info["judged"]
     out["frequent"], out["power_suspect"] = info.get("frequent", 0), info.get("power_suspect", False)
@@ -335,8 +351,7 @@ def _analyze_well(well, df, ts, now, limits):
         tag = TREND_TAG.get(x["kind"])
         if tag in have:
             x.update(last=f"{_fmt(float(have[tag].iloc[-1]), tag)} {UNITS[tag]}", last_time=_t(have[tag].index[-1]))
-    last_ev = info["events"][-1] if info["events"] else None
-    if last_ev and last_ev["ongoing"] and out["stopped"] and last_ev["method"] != "vibration + PIP":
+    if last_ev and last_ev["ongoing"] and out["stopped"]:
         # the shutdown list knows the latest stop; Status-Motor may still show an earlier one
         why = out["stopped"]["reason"]
         out["stopped"].update(since=last_ev["start"], from_start=last_ev["from_start"],
@@ -360,11 +375,11 @@ def _analyze_well(well, df, ts, now, limits):
     if (no_power and running is not True and not out["comms"]) or stale_since:
         vib = [have[t] for t in ("Vib X", "Vib Y") if t in have and t not in silent_tags]
         if vib:
-            nowv = max(float(v.iloc[-1]) for v in vib)
+            nowv = max(float(v.iloc[-5:].median()) for v in vib)
             before = max(float(v.max()) for v in vib)
             if nowv < 0.05 and before > 0.1:
                 guess = "looks stopped (vibration ≈ 0)"
-            elif nowv >= 0.1:
+            elif nowv > limits["vib_stop_g"]:
                 guess = "looks running (vibration normal)"
             elif before <= 0.05:
                 guess = "vibration ≈ 0 all period"
