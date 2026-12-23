@@ -45,11 +45,11 @@ def send_email(subject, html_body, attachments):
 
     ctx = ssl.create_default_context()
     if port == 465:
-        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=60) as s:
+        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=180) as s:
             s.login(user, pwd)
             s.send_message(msg)
     else:
-        with smtplib.SMTP(host, port, timeout=60) as s:
+        with smtplib.SMTP(host, port, timeout=180) as s:
             s.starttls(context=ctx)
             s.login(user, pwd)
             s.send_message(msg)

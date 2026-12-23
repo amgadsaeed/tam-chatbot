@@ -11,6 +11,9 @@ DEFAULTS = {
     "paused": False,
     "interval_min": 120,
     "window_h": 24,
+    "email_on": True,          # send each report by email
+    "telegram_on": False,      # send each report on Telegram (login codes and errors always go there)
+    "charts_on": True,         # attach a 1-day ProductionLink chart of the wells that need a look
     "limits": dict(DEFAULT_LIMITS),
     "last_run": None,          # ISO time (Cairo) of the last finished run
     "last_result": "",         # short text: ok / error message

@@ -146,7 +146,58 @@ def _changes(well, tag, s, limits):
     return {"well": well, "tag": tag, "time": _t(t - pd.Timedelta(minutes=25)),
             "before": _fmt(b, tag), "after": _fmt(a, tag), "unit": UNITS[tag],
             "delta": f"{float(ep[t]):+.0f}{unit}" if unit == "%" else f"{a - b:+.{2 if 'Vib' in tag else 0}f} {unit}",
-            "direction": "up" if a > b else "down"}
+            "direction": "up" if a > b else "down", "b": b, "a": a}
+
+
+def _trend_now(before, after, last):
+    """Where a reading is now, compared with its level before and after a sudden change."""
+    if after == before:
+        return ""
+    back = (last - before) / (after - before)          # 0 = back at the old level, 1 = still at the new one
+    if back < -0.25:
+        return "now below its old level" if last < before else "now above its old level"
+    if back <= 0.25:
+        return "back to normal"
+    if back < 0.75:
+        return "partly back"
+    return "still high" if after > before else "still low"
+
+
+TREND_TAG = {"PIP rising": "PIP", "PIP dropped": "PIP", "PIP below 200 psi": "PIP", "Vibration above 2 G": "Vib X",
+             "Vibration doubled": "Vib X", "Motor temp rising": "Motor Temp"}
+
+
+def _status_now(running, stopped, comms, last_ev, no_power, stale_since, guess):
+    """The well's state at the end of the data, used everywhere in the report:
+    code running / restarting / stopped / nodata / unknown, plus since, restarted, no_data_since, was, how."""
+    n = {"code": "unknown", "since": "", "restarted": "", "no_data_since": "", "was": "", "how": "", "maybe": ""}
+    if comms:
+        n["no_data_since"] = comms["last_seen"]
+    if stopped:
+        return {**n, "code": "stopped", "since": stopped["since"], "from_start": bool(stopped.get("from_start"))}
+    if comms and not comms["last_seen"]:
+        return {**n, "code": "nodata"}
+    if last_ev and last_ev["ongoing"] and not comms:      # running again, but for too short a time to call it a restart
+        tries = last_ev.get("attempts") or []
+        return {**n, "code": "restarting", "since": tries[-1]["start"] if tries and not tries[-1]["end"] else ""}
+    if last_ev and last_ev["end"]:
+        n["restarted"] = last_ev["end"]
+    looks = "running" if guess.startswith("looks running") else "stopped" if guess.startswith("looks stopped") else ""
+    by_gauges = no_power or stale_since
+    if not by_gauges:
+        state = "running" if running else "unknown"
+    elif looks == "stopped":
+        state = "unknown"
+        n["maybe"] = "stopped"
+    elif looks == "running" or (no_power and n["restarted"]):
+        state, n["how"] = "running", "vibration"
+    elif stale_since and running:
+        state, n["how"] = "running", f"power data until {stale_since}"
+    else:
+        state = "unknown"
+    if comms:
+        return {**n, "code": "nodata", "was": state}
+    return {**n, "code": state}
 
 
 def _analyze_well(well, df, ts, now, limits):
@@ -204,7 +255,8 @@ def _analyze_well(well, df, ts, now, limits):
         out["comms"] = {"well": well, "last_seen": _t(last_seen),
                         "hours": round((now - last_seen).total_seconds() / 3600, 1)}
     else:
-        out["lost"] = [{"well": well, "tag": t, "last_seen": _t(lt),
+        out["lost"] = [{"well": well, "tag": t, "last_seen": _t(lt), "value": _fmt(float(have[t].iloc[-1]), t),
+                        "unit": UNITS[t],
                         "hours": round((now - lt).total_seconds() / 3600, 1)} for t, lt in silent]
 
     # gauges stuck at exactly 0 on a running well, or on a well whose power data is not in the export
@@ -248,6 +300,8 @@ def _analyze_well(well, df, ts, now, limits):
             continue
         c = _changes(well, tag, s[s != 0] if tag in GAUGE_TAGS else s, limits)
         if c:
+            v = float(s.iloc[-1])
+            c.update(last=_fmt(v, tag), last_time=_t(s.index[-1]), trend_now=_trend_now(c.pop("b"), c.pop("a"), v))
             out["changes"].append(c)
 
     # one-line status
@@ -258,7 +312,8 @@ def _analyze_well(well, df, ts, now, limits):
     for tag in ("Hz", "Motor Amps", "PIP", "Pd", "Motor Temp", "Vib X"):
         v = last(tag)
         if v is not None:
-            parts.append(f"{_fmt(v, tag)} {UNITS[tag]}" if tag != "Vib X" else f"Vib {_fmt(v, tag)} G")
+            name = {"PIP": "PIP ", "Pd": "Pd ", "Motor Temp": "Motor ", "Vib X": "Vib "}.get(tag, "")
+            parts.append(f"{name}{_fmt(v, tag)} {UNITS[tag]}")
     if out["comms"] and not out["comms"]["last_seen"]:
         status = "No readings in the export window"
     elif out["comms"]:
@@ -276,18 +331,34 @@ def _analyze_well(well, df, ts, now, limits):
     out["frequent"], out["power_suspect"] = info.get("frequent", 0), info.get("power_suspect", False)
     if info["judged"]:
         out["trends"] = SD.trend_alerts(well, df, ts, info["events"], limits, rows=info["rows"])
+    for x in out["trends"]:
+        tag = TREND_TAG.get(x["kind"])
+        if tag in have:
+            x.update(last=f"{_fmt(float(have[tag].iloc[-1]), tag)} {UNITS[tag]}", last_time=_t(have[tag].index[-1]))
     last_ev = info["events"][-1] if info["events"] else None
-    if last_ev and last_ev["ongoing"] and last_ev["method"] == "vibration + PIP" and not out["stopped"]:
+    if last_ev and last_ev["ongoing"] and out["stopped"] and last_ev["method"] != "vibration + PIP":
+        # the shutdown list knows the latest stop; Status-Motor may still show an earlier one
+        why = out["stopped"]["reason"]
+        out["stopped"].update(since=last_ev["start"], from_start=last_ev["from_start"],
+                              reason=last_ev["reason"] or (f"{why} (last reason logged)" if why else ""))
+        if not out["comms"]:
+            status = "Stopped" + (f" — {out['stopped']['reason']}" if out["stopped"]["reason"] else "")
+    trying = bool(last_ev and last_ev["ongoing"] and last_ev["attempts"] and not last_ev["attempts"][-1]["end"])
+    if last_ev and last_ev["ongoing"] and last_ev["method"] == "vibration + PIP" and not out["stopped"] and not trying:
         running = False
-        out["stopped"] = {"well": well, "since": last_ev["start"],
+        out["stopped"] = {"well": well, "since": last_ev["start"], "from_start": last_ev["from_start"],
                           "reason": "vibration ≈ 0 and PIP rising " + ("— power data did not show it"
                                                                        if last_ev.get("power_missed") else "(no power data)")}
         if last_ev.get("power_missed"):
             status = "Stopped — " + out["stopped"]["reason"]
 
-    guess = ""
-    if no_power and running is not True and not out["comms"]:
-        vib = [have[t] for t in ("Vib X", "Vib Y") if t in have]
+    guess, stale_since = "", ""
+    if running and not out["comms"]:
+        seen = [have[t].index[-1] for t in drive] + ([motor.index[-1]] if len(motor) else [])
+        if silent_tags >= set(drive) and now - max(seen) > pd.Timedelta(minutes=limits["silent_min"]):
+            stale_since = _t(max(seen))
+    if (no_power and running is not True and not out["comms"]) or stale_since:
+        vib = [have[t] for t in ("Vib X", "Vib Y") if t in have and t not in silent_tags]
         if vib:
             nowv = max(float(v.iloc[-1]) for v in vib)
             before = max(float(v.max()) for v in vib)
@@ -298,7 +369,9 @@ def _analyze_well(well, df, ts, now, limits):
             elif before <= 0.05:
                 guess = "vibration ≈ 0 all period"
     out["line"] = {"well": well, "status": status, "values": ", ".join(parts),
-                   "running": running, "no_power": no_power, "guess": guess}
+                   "running": running, "no_power": no_power, "guess": guess,
+                   "now": _status_now(running, out["stopped"], out["comms"], last_ev, no_power and running is None,
+                                      stale_since, guess)}
     return out
 
 
@@ -333,7 +406,8 @@ def analyze(zip_path, expected_wells, prev, limits, now):
         if df is None or not len(df):
             r["unreadable"].append(well)
             r["comms_lost"].append({"well": well, "last_seen": "", "hours": None})
-            lines[_norm(well)] = {"well": well, "status": "File empty or unreadable", "values": "", "running": None}
+            lines[_norm(well)] = {"well": well, "status": "File empty or unreadable", "values": "", "running": None,
+                                  "now": {"code": "nodata"}}
             continue
         o = _analyze_well(well, df, ts, now, limits)
         if o["stopped"]:
@@ -358,7 +432,8 @@ def analyze(zip_path, expected_wells, prev, limits, now):
         r["changes"] += o["changes"]
         lines[_norm(well)] = o["line"]
     for w in missing:
-        lines[_norm(w)] = {"well": w, "status": "MISSING from export", "values": "", "running": None}
+        lines[_norm(w)] = {"well": w, "status": "MISSING from export", "values": "", "running": None,
+                           "now": {"code": "missing"}}
     order = expected + [w for w in by_well if _norm(w) not in {_norm(x) for x in expected}]
     r["wells"] = [lines[_norm(w)] for w in order if _norm(w) in lines]
 
@@ -397,8 +472,27 @@ def analyze(zip_path, expected_wells, prev, limits, now):
     keys += [key_of("attempts", {"well": e["well"], **a}, r) for e in r["shutdowns"] for a in e.get("attempts", [])]
     prev_keys = set((prev or {}).get("keys") or [])
     r["keys"] = keys
-    r["new_keys"] = [k for k in keys if k not in prev_keys]
+    r["new_keys"] = [k for k in keys if not _known(k, prev_keys)]
     return r
+
+
+CARRIED = {"start", "from_start", "whole"}
+
+
+def _known(key, prev_keys):
+    """Was this item in the previous report? The period moves forward every run, so an item that now began before
+    the period had its real start time in the previous report: compare those without the time."""
+    if key in prev_keys:
+        return True
+    p = key.split("|")
+    i = next((i for i in range(2, len(p)) if p[i] in CARRIED), None)
+    if i is None:
+        return False
+    for k in prev_keys:
+        q = k.split("|")
+        if len(q) == len(p) and q[:i] == p[:i] and q[i + 1:] == p[i + 1:]:
+            return True
+    return False
 
 
 def _carried(t, r):
@@ -419,9 +513,9 @@ def key_of(section, item, r=None):
     t = lambda v: "start" if _carried(v, r) else v  # noqa: E731
     return {
         "missing": lambda: f"missing|{x}",
-        "stopped": lambda: f"stop|{x['well']}|{x['since']}",
+        "stopped": lambda: f"stop|{x['well']}|{'start' if x.get('from_start') else t(x['since'])}",
         "events": lambda: f"event|{x['well']}|{t(x['time'])}|{x['event']}",
-        "comms_lost": lambda: f"comms|{x['well']}|{x['last_seen']}",
+        "comms_lost": lambda: f"comms|{x['well']}|{x['last_seen'] or 'start'}",
         "lost": lambda: f"lost|{x['well']}|{x['tag']}|{x['last_seen']}",
         "zero": lambda: f"zero|{x['well']}|{x['tag']}|{since()}",
         "frozen": lambda: f"frz|{x['well']}|{x['tag']}|{since()}",
@@ -431,7 +525,7 @@ def key_of(section, item, r=None):
         "trends": lambda: f"trend|{x['well']}|{x['kind']}",
         "changes": lambda: f"chg|{x['well']}|{x['tag']}|{x['time'][:13]}",
         "sd": lambda: f"sd|{x[0]}|{t(x[2])}|{x[3]}",
-        "dt": lambda: f"dt|{x[0]}|{t(x[2])}" + (f"|{x[3]}" if _carried(x[2], r) and len(x) > 3 else ""),
+        "dt": lambda: f"dt|{x[0]}|{t(x[2])}|{x[3] if len(x) > 3 else ''}",
         "sensor": lambda: f"s3|{x[0]}|{t(x[1])}",
         "pipvib": lambda: f"s4|{x[0]}|{t(x[1])}",
     }[section]()

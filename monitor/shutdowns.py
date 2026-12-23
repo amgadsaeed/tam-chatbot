@@ -525,21 +525,29 @@ def trend_alerts(well, df, ts, events, limits=None, rows=None):
     run = [r for r in rows if r.get("state", "Running") != "Stopped"]
     out = []
 
-    def add(kind, detail):
-        out.append({"well": well, "kind": kind, "detail": detail})
+    end_day = rows[-1]["t"].date() if rows else None
+
+    def add(kind, detail, t=None):
+        out.append({"well": well, "kind": kind, "detail": detail, "time": _fmt(t) if t is not None else ""})
+
+    def hm(t):
+        return f"{t:%H:%M}" if t.date() == end_day else f"{t:%d %b %H:%M}"
 
     pip = _series({r["t"]: r["pip"] for r in run if r["pip"] and r["pip"] > 0})
     if len(pip) >= 4:
         b, c = _median_window(pip), _median_window(pip, first=False)
         if c - b > L["pip_trend_psi"]:
-            add("PIP rising", f"{b:.0f} → {c:.0f} psi (+{c - b:.0f}), peak {pip.max():.0f} at {pip.idxmax():%H:%M}")
+            add("PIP rising", f"{b:.0f} → {c:.0f} psi (+{c - b:.0f}), peak {pip.max():.0f} at {hm(pip.idxmax())}",
+                pip.idxmax())
         t_max = pip.idxmax()
         after = pip[pip.index > t_max]
         if len(after) and pip.max() - after.min() >= L["pip_drop_psi"]:
             add("PIP dropped", f"{pip.max():.0f} → {after.min():.0f} psi (-{pip.max() - after.min():.0f}) "
-                               f"by {after.idxmin():%H:%M}")
+                               f"by {hm(after.idxmin())}", after.idxmin())
         if pip.iloc[-1] < L["pip_low_psi"]:
-            add("PIP below 200 psi", f"last {pip.iloc[-1]:.0f} psi at {pip.index[-1]:%H:%M}")
+            above = pip[pip >= L["pip_low_psi"]]
+            since = None if above.empty else pip[pip.index > above.index[-1]].index[0]
+            add("PIP below 200 psi", f"since {hm(since)}" if since is not None else "whole period", since)
 
     vx = _series({r["t"]: r["vx"] for r in rows if r["vx"] and r["vx"] > 0})
     if len(vx):
@@ -548,7 +556,8 @@ def trend_alerts(well, df, ts, events, limits=None, rows=None):
         over = over[[(v < 5.5) or any(s - pd.Timedelta(minutes=15) <= t <= s + pd.Timedelta(minutes=120)
                                       for s in starts) for t, v in over.items()]]
         if len(over):
-            add("Vibration above 2 G", f"max {over.max():.2f} G at {over.idxmax():%H:%M} ({len(over)} readings)")
+            add("Vibration above 2 G", f"max {over.max():.2f} G at {hm(over.idxmax())} ({len(over)} readings)",
+                over.idxmax())
         if len(vx) >= 4:
             b, c = _median_window(vx), _median_window(vx, first=False)
             if b >= 0.05 and c >= L["vib_double_ratio"] * b:
