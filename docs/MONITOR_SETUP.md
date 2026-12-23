@@ -67,8 +67,8 @@ Shutdown and restart-attempt limits (also changeable with `/monitor_set`):
 `vib_stop_g` (0.15 G: at or below = stopped vibration), `vib_run_g` (0.20 G), `pip_rise_stop_psi` (3 psi),
 `min_stop_sec` (90 s: shorter shutdowns are ignored), `min_attempt_sec` (60 s: shortest restart attempt, measured
 from the last stopped reading before it to the first stopped reading after it),
-`attempt_min_signals` (2 signs needed for an attempt seen on the gauges), `attempt_window_min` (2 min),
-`attempt_pip_fall_psi` (5 psi), `attempt_pd_rise_psi` (20 psi), `attempt_tm_rise_f` (1 °F),
+`power_quiet_min` (30 min), `slow_stop_min` (5 min),
+`attempt_pip_fall_psi` (5 psi), `attempt_pd_rise_psi` (20 psi),
 `restart_ok_min` (10 min), `restart_pip_recover_pct` (50 %), `short_run_min` (30 min), `long_stop_h` (6 h),
 `frequent_trips` (3), `abnormal_window_min` (30 min), `abnormal_amps_high_pct` (120 %), `abnormal_amps_low_pct` (50 %),
 `abnormal_pip_drop_psi` (10 psi), `sensor_confirm_psi` (10 psi), `power_confirm_min` (10 min),
@@ -78,17 +78,39 @@ Only your chat (MONITOR_CHAT_ID) can use these buttons.
 
 ## 1-day charts
 
-For every well with restart attempts, no data, data gaps, readings lost, changes without power data or sudden changes,
-the bot opens the well in ProductionLink, presses **1 D** and attaches the chart (`WELL_1D.jpg`). This takes about a
-minute per well, so the report arrives later, and well requests to the bot wait until it is done.
-A chart is only attached when the name in the chart's header is the right well and the period is 1 day. Charts that
-could not be taken are listed at the end of the report with the reason; the report is sent anyway. Limits: 30 wells and
-25 minutes per run (`MONITOR_CHART_MAX_WELLS`, `MONITOR_CHART_MAX_MIN` environment variables in the workflow).
+For every well that stopped or restarted, or has restart attempts, no data, data gaps, readings lost or sudden changes,
+the bot opens the well in ProductionLink, presses **1 D** and attaches the chart (`WELL_1D.jpg`). ProductionLink's 1 D view
+runs from yesterday 00:00 to now, so it shows 24 to 48 hours. Three tabs work side by side; wells that fail are tried once
+more, one at a time in a single tab. Well requests to the bot wait until the charts are done.
+A chart is only attached when the name in the chart's header is the right well and the period is the 1 D view. Charts that
+could not be taken are listed at the end of the report with the reason; the report is sent anyway. If 3 or more fail, a
+picture of the ProductionLink page (`charts_error.png`) comes with the report. `/monitor` shows how long the last run took, step by step.
+Limits (environment variables in the workflow): `MONITOR_CHART_TABS` (3; use 1 if tabs disturb each other),
+`MONITOR_CHART_MAX_WELLS` (30), `MONITOR_CHART_MAX_MIN` (12).
+
+## How the report is laid out
+
+Each well appears **once**, with everything that happened to it in time order, in one of these groups:
+**Stopped now** · **Was down, running now** · **No data** · **Needs a look** (sudden changes, readings lost, data gaps, zero or
+frozen gauges) · **Slow trends**. Wells are newest first. Whole-period gauge problems are one short list at the end, by
+problem. Email and Telegram use the same groups. In the Excel file: *Summary* = the same, *Shutdowns* = every stop and
+restart attempt, *All wells* = every well with its status, *Details* = every finding by type.
+
+## How running, stopped and restarted are decided
+
+- **Restarted** on the gauges = vibration back above 0.15 G **and** (PIP dropping **or** Pd increasing) compared with the
+  last stopped readings. Motor temperature is not used: it also rises after a stop. Vibration alone, or a PIP drop alone,
+  is not a restart, and neither is a PIP / Pd that was already moving that way while stopped.
+- Every restart shows its proof, e.g. "Restarted after 6.3 h — Vib 0.01 → 0.36 G, PIP 1086 → 932 psi". If only the power data
+  says so, the report says "power data only", or "the gauges do NOT confirm it".
+- **Stopped** on the gauges = vibration at or below 0.15 G and PIP rising (or Pd falling), also when it moves slowly.
+- Power data that has been silent for 30 min says nothing about now; the gauges decide.
+- A set speed (Hz) alone, with no "Running" and no amps while the vibration stays at stopped level, is not a restart.
+- One single stopped-level reading between running readings is not a stop.
 
 ## What the report flags
 
-Every section is sorted newest first; inside one well, events run from oldest to newest. Next to each well name, in
-every section, is its **status now**: 🔴 STOPPED since …, 🟢 RUNNING (restarted …), 🟡 JUST RESTARTED (running again for
+Next to each well name is its **status now**: 🔴 STOPPED since …, 🟢 RUNNING (restarted …), 🟡 JUST RESTARTED (running again for
 less than about 10 minutes, too early to confirm), ⚫ NO DATA since …, 🟠 LOOKS STOPPED,
 ⚪ UNKNOWN (no power data to tell).
 
@@ -103,8 +125,8 @@ less than about 10 minutes, too early to confirm), ⚫ NO DATA since …, 🟠 L
    the gap; if the data ends while stopped, the duration counts to the end of the data ("data ends hh:mm").
    Inside a shutdown, every **restart attempt** gets its own line ("⚠️ 18:48 restart attempt → tripped 19:01
    (13 min) — Motor Current OL Alarm"). An attempt is: one power reading of running (Status-Motor Running,
-   Hz > 0.1 or amps > 5); or at least 2 of these on the gauges within 2 min — vibration back above 0.15 G, PIP falls
-   5 psi, Pd rises 20 psi, motor temp rises; or a new shutdown reason while stopped. A run ends the shutdown only
+   Hz > 0.1 or amps > 5); or, on the gauges, vibration back above 0.15 G and (PIP falls 5 psi or Pd rises 20 psi);
+   or a new shutdown reason while stopped. A run ends the shutdown only
    if it lasts 10 min or more, does not end in a trip and PIP comes back at least half way to its level before the
    stop (or if it lasts 30 min or more); a restart that stops again within 30 min is marked "⚠️ short run".
    Also shown: "🔁 N restart attempts, all failed", "⚠️ frequent trips (N)" (3 or more shutdowns), "no reason
@@ -129,7 +151,7 @@ less than about 10 minutes, too early to confirm), ⚫ NO DATA since …, 🟠 L
 10. **Long-standing gauge problems (whole period)** — gauges reading 0 or frozen for the whole period, and wells
    whose shutdowns cannot be judged, grouped at the end with one line per well.
 
-The first line of the report counts each kind of finding (🛑 stopped now · 🔁 restarted · ⚠️ restart attempts · ...).
+The first lines of the *Summary* sheet count each kind of finding (🛑 stopped now · 🔁 restarted · ⚠️ restart attempts · ...).
 Things a shutdown already explains are left out: the Hz / amps of a stopped well, sudden changes during a shutdown,
 and shutdown-reason and start/stop rows of wells already listed with a shutdown (they stay in the Last SD sheet).
 
