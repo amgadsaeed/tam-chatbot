@@ -696,76 +696,68 @@ def _all_wells(r):
     return sorted(rows, key=lambda x: (CODE_ORDER.get(x[1].get("code"), 4), x[0]["well"].upper()))
 
 
-FONT = "font-family:Segoe UI,Arial,sans-serif;"
-PAGE_W = 900
-
-
 def to_html(r):
-    """Email body. Outlook draws it with Word: only tables with fixed widths, bgcolor and the font on every cell are safe
-    there, and symbols such as colored dots turn black, so color comes from the cells."""
+    """Email body: one small table per section (Well | Detail | NEW), as wide as its text, then all wells.
+    The font is on every cell because Outlook does not pass the page font on to tables."""
     e = html.escape
     title, win = _header(r)
-    G, chronic = cards(r), long_standing(r)
-    n_new = sum(x["new"] for _, rows in G for x in rows)
-    line = "border-bottom:1px solid #D9DEE3;"
+    secs = sections(r)
+    flagged = len({x["well"] for _, rows in secs for x in rows})
+    ref = _dt(r.get("generated"))
+    font = "font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2933;"
+    cell = font + "border:1px solid #d9dee3;padding:4px 8px;text-align:left;vertical-align:top;"
 
-    def td(text, width="", style="", bg="", size=13, color="1F2933"):
-        return (f"<td valign='top' align='left'" + (f" width='{width}'" if width else "") + (f" bgcolor='#{bg}'" if bg else "")
-                + f" style='{FONT}font-size:{size}px;line-height:1.45;color:#{color};padding:8px 10px;"
-                + f"{style}'>{text}</td>")
+    def td(text, style=""):
+        return f"<td style='{cell}{style}'>{text}</td>"
 
-    def table(rows, cols=(PAGE_W,)):
-        grid = "<colgroup>" + "".join(f"<col width='{c}' style='width:{c}px'>" for c in cols) + "</colgroup>"
-        return (f"<table cellpadding='0' cellspacing='0' border='0' width='{PAGE_W}' style='width:{PAGE_W}px;"
-                f"border-collapse:collapse;table-layout:fixed'>{grid}{''.join(rows)}</table>")
+    def table(names, rows):
+        head = "".join(f"<th bgcolor='#f3f5f7' style='{cell}background:#f3f5f7'>{x}</th>" for x in names)
+        return (f"<table cellspacing='0' cellpadding='0' style='border-collapse:collapse'><tr>{head}</tr>"
+                + "".join(f"<tr>{''.join(c)}</tr>" for c in rows) + "</table>")
 
-    gap = "<p style='margin:0;font-size:10px;line-height:14px'>&nbsp;</p>"
-    out = ["<html><head><meta charset='utf-8'></head><body style='margin:12px;background:#FFFFFF'>",
-           table(["<tr>" + td(f"<b style='font-size:20px'>{e(title)}</b><br><span style='color:#52606D'>{e(win)} &nbsp;|&nbsp; "
-                              f"{len(r['wells'])} wells</span>", PAGE_W, "padding-left:0;") + "</tr>"])]
-    for x in r.get("warnings") or []:
-        out.append(table(["<tr>" + td(f"<b>Warning:</b> {e(x)}", PAGE_W, bg="FFEBD6") + "</tr>"]))
-    if not G and not chronic:
-        return "".join(out + [table(["<tr>" + td("<b>No issues found.</b>", PAGE_W, bg="E2F3E5") + "</tr>"]), "</body></html>"])
+    def status(n):
+        """The status in words, colored. No colored dots: Outlook prints them black."""
+        text = _status_text(n, lambda x: _short(x, ref), ref)
+        return f"<b style='color:#{STATUS_INK.get((n or {}).get('code'), '6B4E00')}'>{e(text)}</b>" if text else ""
 
-    n = {g: len(rows) for g, rows in G}
-    tiles = [(n.get(g, 0), GROUPS[g][4], GROUPS[g][3], GROUPS[g][2]) for g in GROUPS] + [(n_new, "with something new", "FFF4C2", "8A6D00")]
-    w = PAGE_W // len(tiles)
-    out.append(table(["<tr>" + "".join(
-        td(f"<b style='font-size:22px;color:#{c}'>{k}</b><br>{e(label)}", w, "border-right:4px solid #FFFFFF;", bg, 12)
-        for k, label, bg, c in tiles) + "</tr>"], [w] * len(tiles)))
-    out.append(table(["<tr>" + td("Each well appears once. Wells are newest first; inside a well, events run from oldest to newest."
-                                  + (" Charts (ProductionLink 1 D view) are attached for the wells marked <b>chart attached</b>."
-                                     if r.get("charts") else ""), PAGE_W, "padding-left:0;", size=12, color="52606D") + "</tr>"]))
-    for g, rows in G:
-        _, name, bar, tint, _ = GROUPS[g]
-        body = [f"<tr><td colspan='3' bgcolor='#{bar}' style='{FONT}font-size:15px;color:#FFFFFF;padding:7px 10px'>"
-                f"<b>{e(name)} ({len(rows)})</b></td></tr>"]
+    def story(lines):
+        """Without what the status and the NEW column already say, and only the last attempts of a long series."""
+        lines = [re.sub(r"— (\d+)(?=$| )", r"— code \1", x.replace(f" {NEW}", "")) for x in lines if not x.startswith("🔴 still")]
+        tries = [i for i, x in enumerate(lines) if "restart attempt →" in x]
+        hide = tries[:-MAX_TRIES_SHOWN]
+        return [f"⚠️ {len(hide)} earlier restart attempt(s) failed too (listed in the Excel file)" if i == hide[-1] else x
+                for i, x in enumerate(lines) if i not in hide[:-1]] if hide else lines
+
+    h2 = lambda text: f"<h2 style='{font}font-size:16px;margin:18px 0 4px'>{e(text)}</h2>"  # noqa: E731
+    parts = [f"<html><head><meta charset='utf-8'></head><body style='{font}'>",
+             f"<h1 style='{font}font-size:20px'>🛢 {e(title)}</h1><p style='{font}'>{e(win)}<br>"
+             f"{new_count(r)} well(s) with something new · {flagged} well(s) flagged · {len(r['wells'])} wells in total"
+             + (f"<br><b>{e(glance(r, secs))}</b>" if secs else "") + "</p>"]
+    parts += [f"<p style='{font}'><b>⚠️ {e(x)}</b></p>" for x in r.get("warnings") or []]
+    if not secs:
+        parts.append(f"<p style='{font}'>✅ No issues found.</p>")
+    for sec, rows in secs:
+        emoji, name = SECTIONS[sec][:2]
+        body = []
         for x in rows:
-            well = f"<b style='font-size:14px'>{e(x['well'])}</b>"
-            if x["new"]:
-                well += " &nbsp;<b style='color:#C62828'>NEW</b>"
-            well += f"<br><b style='font-size:12px;color:#{STATUS_INK.get(x['status'].get('code'), '6B4E00')}'>{e(x['text'])}</b>"
-            if x["chart"]:
-                well += "<br><span style='font-size:12px;color:#52606D'>chart attached</span>"
-            happened = "<br>".join((f"<b>{e(t)}</b>&nbsp; " if t else "") + e(d) for t, d in x["lines"])
-            vals = [v for v in x["last"].split(", ") if v]
-            latest = "<br>".join(e(" · ".join(vals[i:i + 2])) for i in range(0, len(vals), 2))
-            body.append("<tr>" + td(well, 220, line, tint) + td(happened, PAGE_W - 220 - 180, line)
-                        + td(latest, 180, line, size=12, color="52606D") + "</tr>")
-        out += [gap, table(body, (220, PAGE_W - 400, 180))]
-    if chronic:
-        body = [f"<tr><td colspan='2' bgcolor='#78858F' style='{FONT}font-size:15px;color:#FFFFFF;padding:7px 10px'>"
-                "<b>Long-standing gauge problems (whole period)</b></td></tr>"]
-        body += ["<tr>" + td(f"<b>{e(k)}</b>", 300, line, "ECEFF1", 12) + td(e(v), PAGE_W - 300, line, size=12) + "</tr>"
-                 for k, v in chronic]
-        out += [gap, table(body, (300, PAGE_W - 300))]
-    foot = ([e(_failed_charts(r))] if _failed_charts(r) else []) + [
-        "The Excel file has every well, all shutdowns and the full details. Send /monitor to the Telegram bot to pause, "
-        "run now or change settings."]
-    out += [gap, table(["<tr>" + td("<br>".join(foot), PAGE_W, "padding-left:0;", size=12, color="52606D") + "</tr>"]),
-            "</body></html>"]
-    return "".join(out)
+            text = [status(x["status"])] if sec != "missing" else []
+            text += [e(d) for d in [x["summary"], *story(x["lines"])] if d]
+            if x["last"]:
+                text.append(f"<span style='color:#6b7785'>Latest: {e(x['last'])}</span>")
+            body.append((td(f"<b>{e(x['well'])}</b>" + (" 📷" if x["chart"] else ""), "white-space:nowrap;"),
+                         td("<br>".join(t for t in text if t)),
+                         td("NEW" if x["new"] else "", "color:#b42318;font-weight:600;")))
+        parts.append(h2(f"{emoji} {name} ({len(rows)})") + table(("Well", "Detail", ""), body))
+    foot = ([e(_failed_charts(r))] if _failed_charts(r) else []) + (
+        ["📷 = ProductionLink 1 D chart attached to this email."] if r.get("charts") else [])
+    if foot:
+        parts.append(f"<p style='{font}'>{'<br>'.join(foot)}</p>")
+    parts.append(h2("All wells") + table(("Well", "Status", "Latest values"), [
+        (td(f"<b>{e(w['well'])}</b>", "white-space:nowrap;"), td(status(n) or e(w["status"])), td(e(w["values"])))
+        for w, n, _ in _all_wells(r)]))
+    parts.append(f"<p style='{font}color:#6b7785'>Sent automatically by the ESP monitor bot. "
+                 "Use /monitor in Telegram to pause, run now or change settings.</p></body></html>")
+    return "".join(parts)
 
 
 STATUS_INK = {"stopped": "C62828", "running": "2E7D32", "restarting": "8A6D00", "nodata": "37474F", "missing": "37474F",
