@@ -191,6 +191,18 @@ class _Job:
         return todo
 
 
+def sizes(charts):
+    """{well: (width, height)} of the pictures."""
+    out = {}
+    for w, p in charts.items():
+        try:
+            with Image.open(p) as im:
+                out[w] = im.size
+        except Exception:
+            pass
+    return out
+
+
 def _fit_email(paths):
     """Make the pictures smaller when all of them together are too big for one email."""
     for width, quality in ((1400, 70), (1100, 60), (900, 45)):

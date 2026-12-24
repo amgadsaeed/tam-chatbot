@@ -91,7 +91,8 @@ Limits (environment variables in the workflow): `MONITOR_CHART_TABS` (3; use 1 i
 ## How the report is laid out
 
 **Email:** one small table per type of finding (Well | Detail | NEW), then *All wells*. The first line of every detail is the
-well's status now. A camera after the well name means its chart is attached.
+well's status now. The 1 D charts are shown inside the email, each
+under the first table that names the well.
 
 **Telegram and the Excel *Summary*:** each well appears **once**, with everything that happened to it in time order, in one of these groups:
 **Stopped now** · **Was down, running now** · **No data** · **Needs a look** (sudden changes, readings lost, data gaps, zero or

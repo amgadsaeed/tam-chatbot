@@ -23,25 +23,34 @@ def recipients():
     return [a.strip() for a in raw.split(",") if a.strip()] or [DEFAULT_TO]
 
 
-def send_email(subject, html_body, attachments):
-    if not configured():
-        raise RuntimeError("Email is not set up (SMTP_USER / SMTP_PASS secrets are missing).")
-    user, pwd = os.environ["SMTP_USER"], os.environ["SMTP_PASS"]
-    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-    port = int(os.environ.get("SMTP_PORT", "587"))
-    to = recipients()
-
+def build_message(subject, html_body, attachments, pictures=None):
+    """pictures: {id used in the text as cid:id -> image path}; they show inside the email, not as separate files."""
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = os.environ.get("SMTP_FROM", user)
-    msg["To"] = ", ".join(to)
+    msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER", "")
+    msg["To"] = ", ".join(recipients())
     msg.set_content("This report is best viewed as HTML. The Excel file is attached.")
     msg.add_alternative(html_body, subtype="html")
+    body = msg.get_payload()[1]
+    for cid, p in (pictures or {}).items():
+        with open(p, "rb") as f:
+            body.add_related(f.read(), maintype="image", subtype="jpeg", cid=f"<{cid}>", disposition="inline",
+                             filename=os.path.basename(p))
     for p in attachments:
         ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
         main, sub = ctype.split("/", 1)
         with open(p, "rb") as f:
             msg.add_attachment(f.read(), maintype=main, subtype=sub, filename=os.path.basename(p))
+    return msg
+
+
+def send_email(subject, html_body, attachments, pictures=None):
+    if not configured():
+        raise RuntimeError("Email is not set up (SMTP_USER / SMTP_PASS secrets are missing).")
+    user, pwd = os.environ["SMTP_USER"], os.environ["SMTP_PASS"]
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    msg = build_message(subject, html_body, attachments, pictures)
 
     ctx = ssl.create_default_context()
     if port == 465:

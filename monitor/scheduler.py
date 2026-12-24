@@ -18,7 +18,7 @@ from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 from . import analyze as A
 from . import mailer, report, state
 from .export_flow import export_company_zip
-from .screenshots import capture_charts
+from .screenshots import capture_charts, sizes
 
 TZ = ZoneInfo(os.environ.get("MONITOR_TZ", "Africa/Cairo"))
 CHAT_ID = int(os.environ["MONITOR_CHAT_ID"]) if os.environ.get("MONITOR_CHAT_ID", "").strip() else None
@@ -127,7 +127,8 @@ async def _deliver(bot, notify, r, text, xlsx, charts, subject, shot=None):
     if st["email_on"]:
         if mailer.configured():
             try:
-                await asyncio.to_thread(mailer.send_email, subject, report.to_html(r), [xlsx, *charts.values(), *([shot] if shot else [])])
+                await asyncio.to_thread(mailer.send_email, subject, report.to_html(r), [xlsx, *([shot] if shot else [])],
+                                        {report.chart_id(w): p for w, p in charts.items()})
                 sent = True
                 await notify("📧 Email sent")
             except Exception as e:
@@ -211,7 +212,7 @@ async def run_once(bot, reason="scheduled"):
                     charts, r["charts_failed"] = await capture_charts(B, want, work, notify)
                 except Exception as e:               # the report matters more than its pictures
                     r["charts_failed"] = {w: str(e)[:120] for w in want}
-                r["charts"] = {w: os.path.basename(p) for w, p in charts.items()}
+                r["charts"], r["chart_px"] = {w: os.path.basename(p) for w, p in charts.items()}, sizes(charts)
                 await notify(f"📷 {len(charts)} of {len(want)} charts ready")
                 page_pic = os.path.join(work, "charts_error.png")
                 if len(want) - len(charts) >= 3 and os.path.exists(page_pic):    # most likely the page changed: show it

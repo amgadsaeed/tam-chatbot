@@ -696,6 +696,14 @@ def _all_wells(r):
     return sorted(rows, key=lambda x: (CODE_ORDER.get(x[1].get("code"), 4), x[0]["well"].upper()))
 
 
+CHART_W = 900      # width of a chart in the email
+
+
+def chart_id(well):
+    """The name that links a chart in the email text to its picture. Plain letters and digits for any well name."""
+    return f"chart-{well.encode().hex()}@esp-monitor"
+
+
 def to_html(r):
     """Email body: one small table per section (Well | Detail | NEW), as wide as its text, then all wells.
     The font is on every cell because Outlook does not pass the page font on to tables."""
@@ -736,9 +744,10 @@ def to_html(r):
     parts += [f"<p style='{font}'><b>⚠️ {e(x)}</b></p>" for x in r.get("warnings") or []]
     if not secs:
         parts.append(f"<p style='{font}'>✅ No issues found.</p>")
+    shown = set()
     for sec, rows in secs:
         emoji, name = SECTIONS[sec][:2]
-        body = []
+        body, charts = [], []
         for x in rows:
             text = [status(x["status"])] if sec != "missing" else []
             text += [e(d) for d in [x["summary"], *story(x["lines"])] if d]
@@ -748,8 +757,17 @@ def to_html(r):
                          td("<br>".join(t for t in text if t)),
                          td("NEW" if x["new"] else "", "color:#b42318;font-weight:600;")))
         parts.append(h2(f"{emoji} {name} ({len(rows)})") + table(("Well", "Detail", ""), body))
+        for x in rows:                            # each chart once, under the first table that names the well
+            if x["chart"] and x["well"] not in shown:
+                shown.add(x["well"])
+                px = (r.get("chart_px") or {}).get(x["well"])     # Outlook stretches a picture without its height
+                high = f" height='{round(CHART_W * px[1] / px[0])}'" if px else ""
+                charts.append(f"<p style='{font}margin:12px 0 4px'>📷 <b>{e(x['well'])}</b> — {status(x['status'])}</p>"
+                              f"<p style='{font}margin:0'><img src='cid:{chart_id(x['well'])}' width='{CHART_W}'{high} "
+                              f"alt='{e(x['well'])} chart' style='width:{CHART_W}px;max-width:100%;height:auto;border:1px solid #d9dee3'></p>")
+        parts += charts
     foot = ([e(_failed_charts(r))] if _failed_charts(r) else []) + (
-        ["📷 = ProductionLink 1 D chart attached to this email."] if r.get("charts") else [])
+        ["📷 = the well has a ProductionLink 1 D chart in this email."] if r.get("charts") else [])
     if foot:
         parts.append(f"<p style='{font}'>{'<br>'.join(foot)}</p>")
     parts.append(h2("All wells") + table(("Well", "Status", "Latest values"), [
