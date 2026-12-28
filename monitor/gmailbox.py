@@ -1,11 +1,11 @@
 """BEACON emails read from the bot's own Gmail over IMAP.
 
-A Power Automate flow copies each BEACON email from the work mailbox to this Gmail: the subject is tagged
-"[ESPBOT] ", a hidden line at the top of the body carries the original sender, time, message id and
-conversation (ESP-META::FROM=..|DATE=..|ID=..|CONV=..::), and the request forms ride along as .xlsx
-attachments. We read them with the same Gmail app password that sends the reports (SMTP_USER / SMTP_PASS).
-Only read: this never sends or deletes anything. The same mail shape as monitor/inbox.py, so the rest of
-the bot does not care which route is used.
+A Power Automate flow forwards each BEACON email from the work mailbox to this Gmail. The forwarded copy
+carries a hidden line at the top of its body with the original sender, time, message id and conversation
+(ESP-META::FROM=..|DATE=..|ID=..|CONV=..::), and the request forms ride along as the .xlsx attachments
+they already were. We find our copies by that marker in the body, and read them with the same Gmail app
+password that sends the reports (SMTP_USER / SMTP_PASS). Only read: this never sends or deletes anything.
+The same mail shape as monitor/inbox.py, so the rest of the bot does not care which route is used.
 """
 import email
 import imaplib
@@ -22,6 +22,11 @@ from .mailbox import plain
 HOST = "imap.gmail.com"
 TAG = "[ESPBOT] "
 _META = re.compile(r"ESP-META::(.*?)::", re.S)
+_PREFIX = re.compile(r"^(?:\s*(?:FW:|FWD:|\[ESPBOT\]))+\s*", re.I)   # strip the forward tag (keep a real Re:)
+
+# The From/Sent/To/Subject block Outlook puts on top when it forwards. It has to go: the reader takes everything below a
+# "From:" line for an older, quoted email. Only the first block, at the very top; the ones further down do mark old emails.
+_HEAD = re.compile(r"\A\s*(?:_{8,}\s*)?From:[^\n]*\n(?:[^\n]*\n){0,12}?[ \t]*Subject:[^\n]*(?:\n[ \t]*Importance:[^\n]*)?", re.I)
 
 
 def configured():
@@ -103,7 +108,7 @@ def beacon_mails(days=30, _conn=None):
         M.login(os.environ["SMTP_USER"].strip(), os.environ["SMTP_PASS"].strip())
     try:
         M.select("INBOX", readonly=True)
-        data = M.search(None, "SUBJECT", "ESPBOT")[1]          # substring match; brackets would need quoting
+        data = M.search(None, "BODY", "ESP-META")[1]           # our forwarded copies all carry this marker
         nums = data[0].split() if data and data[0] else []
         since, out, bad = datetime.now(timezone.utc) - timedelta(days=days), {}, 0
         for num in nums:
@@ -119,12 +124,13 @@ def beacon_mails(days=30, _conn=None):
                 continue
             if t < since:
                 continue
-            text = plain({"contentType": "html" if is_html else "text", "content": _META.sub("", body)}).strip()
+            text = plain({"contentType": "html" if is_html else "text", "content": _META.sub("", body)})
+            text = _HEAD.sub("", text).strip()
             forms, whole = _forms(files)
             mid = meta.get("id") or _dec(msg.get("Message-ID") or num.decode(errors="ignore"))
             addr = re.search(r"[\w.+\-']+@[\w.\-]+", meta.get("from", ""))
             out[mid] = {"id": mid, "conv": meta.get("conv") or mid, "time": f"{t:%Y-%m-%dT%H:%M:%SZ}",
-                        "sender": addr[0] if addr else "", "subject": _dec(msg.get("Subject", "")).removeprefix(TAG).strip(),
+                        "sender": addr[0] if addr else "", "subject": _PREFIX.sub("", _dec(msg.get("Subject", ""))).strip(),
                         "forms": forms, "partial": bool(files) and not whole, "text": text}
         return sorted(out.values(), key=lambda m: m["time"]), bad
     finally:

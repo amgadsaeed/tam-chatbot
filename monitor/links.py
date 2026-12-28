@@ -151,19 +151,38 @@ async def _link(bot, chat_id):
 
 
 # ----------------------------------------------------------------------------------- the check itself
+def _checklist(rows, pl_wells, mail_count, facts):
+    """What this check really looked at (shown ticked in the email); a comparison that did not happen is left out.
+    mail_count: number of BEACON emails read, or None if they were not checked this run."""
+    home = scada._tab_for("KHALDA PETROLEUM COMPANY", rows)
+    out = [f"Loaded the SCADA sheet — {len(rows)} module rows"
+           + (f", {sum(r['tab'] == home for r in rows)} of them in the {home} tab" if home else "")]
+    if pl_wells and home:
+        out.append(f"Compared well names and Online/Inactive status with ProductionLink — {len(pl_wells)} wells")
+    if mail_count is not None:
+        out.append("Read the BEACON emails of the last 30 days — " + (f"{mail_count} found" if mail_count else "none found"))
+    asked = len({scada.well_key(f["well"]) for f in facts})
+    if asked:
+        out.append("Compared the sheet with what those emails ask for (status, Modem SN, SIM, sensor, drive, RTU, IP, "
+                   f"where given) — {asked} wells")
+    return out
+
+
 def _check(pl_wells, pl_before):
-    """(recommendations, notes). Runs in a thread; only reads."""
+    """(recommendations, notes, checks). Runs in a thread; only reads."""
     rows, notes, facts, unclear = scada.read_tabs(scada.load_tabs()), [], [], []
     if not rows:
         raise scada.SheetError("no tab with the columns Well and Modem SN was found")
     user = mailbox.linked()
     src, _kind = _beacon_src()
+    mail_count = None                             # None = the BEACON emails were not checked this run
     if src:                                       # BEACON emails copied by Power Automate (to the bot's Gmail or a sheet)
         from . import mailer
         try:
             mails, bad = src.beacon_mails()
             own = {a.split("@")[-1].lower() for a in mailer.recipients()} - {"gmail.com"}
             facts, unclear = beacon.read_mails(mails, *own)
+            mail_count = len(mails)
             if mails and not any(m["sender"].lower().split("@")[-1] in own for m in mails):
                 notes.append("No request from your team is among the BEACON emails yet, only other emails.")
             if bad:
@@ -172,27 +191,33 @@ def _check(pl_wells, pl_before):
             notes.append(f"The BEACON emails were not checked: {str(e)[:200]}")
     elif user:
         try:
-            facts, unclear = beacon.read_mails(mailbox.beacon_mails(), user.split("@")[-1])
+            mails = mailbox.beacon_mails()
+            facts, unclear = beacon.read_mails(mails, user.split("@")[-1])
+            mail_count = len(mails)
         except Exception as e:
             notes.append(f"The BEACON emails were not checked: {str(e)[:200]}")
     else:
         notes.append("The BEACON emails were not checked: the mailbox is not linked and there is no Beacon inbox sheet (send /email to the bot).")
-    return scada.recommend(rows, pl_wells, facts, unclear, pl_before), notes
+    recs = scada.recommend(rows, pl_wells, facts, unclear, pl_before)
+    return recs, notes, _checklist(rows, pl_wells, mail_count, facts)
 
 
 async def refresh(pl_wells=None):
-    """Compare again and remember the result. Returns (recommendations without the ignored ones, notes)."""
+    """Compare again and remember the result. Returns (recommendations without the ignored ones, notes, checks)."""
     st = state.load()
     wells = st["pl_wells"] if pl_wells is None else list(pl_wells)
     before = st["pl_prev"] if pl_wells is None else st["pl_wells"] or None
-    recs, notes = await asyncio.to_thread(_check, wells, before)
+    recs, notes, checks = await asyncio.to_thread(_check, wells, before)
     st = state.load()
+    hidden = sum(x["id"] in st["sheet_ignored"] for x in recs)
+    if hidden:
+        notes = notes + [f"{hidden} change(s) you chose to ignore are not shown."]
     recs = [{**x, "new": x["id"] not in st["sheet_seen"]} for x in recs if x["id"] not in st["sheet_ignored"]]
     st["sheet_recs"] = recs
     if pl_wells is not None:
         st["pl_prev"], st["pl_wells"] = before, wells
     state.save(st)
-    return recs, notes
+    return recs, notes, checks
 
 
 async def check_for_report(r, wells, notify):
@@ -200,7 +225,7 @@ async def check_for_report(r, wells, notify):
     if not scada.configured():
         return []
     await notify("📋 Checking the SCADA sheet...")
-    r["sheet"], r["sheet_notes"] = await refresh(wells)
+    r["sheet"], r["sheet_notes"], r["sheet_checks"] = await refresh(wells)
     return [x for x in r["sheet"] if x["new"]]
 
 
@@ -270,7 +295,7 @@ async def on_link(update, context):
     elif act == "again":
         await q.answer("Comparing, this takes a moment")
         try:
-            recs, notes = await refresh()
+            recs, notes, _ = await refresh()
             await _edit(q, *_sheet_view(recs, note=" ".join(notes)))
         except Exception as e:
             await context.bot.send_message(chat, f"❌ The sheet could not be compared: {str(e)[:300]}")

@@ -188,11 +188,11 @@ once and keeps the user you choose.
 ## BEACON emails to the bot's Gmail (`/email`)
 
 What it is for: the bot reads the emails to and from beacon@bakerhughes.com without a link to your mailbox. A Power Automate
-flow called "Beacon inbox" copies each of those emails to the bot's own Gmail (the same address that sends the reports). The
+flow called "Beacon inbox" forwards each of those emails to the bot's own Gmail (the same address that sends the reports). The
 bot only reads that Gmail. Login codes do not come this way: the bot asks for them on Telegram.
 
 How the flow works: every hour it takes the BEACON emails of the last 3 hours from your *Inbox* and *Sent Items*. For each one
-it sends a copy to the bot's Gmail — the request forms travel along as the Excel files they are, and a tiny hidden line at the
+it forwards a copy to the bot's Gmail — the request forms travel along as the Excel files they are, and a tiny hidden line at the
 top of the copy carries who the email was from and when. **Five minutes later the flow removes that copy from your Sent folder**
 (it moves it to *Deleted Items*, so you can still get it back there for about 30 days). The same email can be copied two or
 three times; the bot counts it once.
@@ -207,12 +207,14 @@ Setup on the bot's side:
    The bot reads the Gmail with the same app password it uses to send — Gmail's IMAP is on by default, so there is nothing to switch on.
 2. Add the GitHub secret `BEACON_GMAIL` with the value `1`. This tells the bot to read BEACON emails from the Gmail. Restart the bot.
    (If you had the old sheet route, you can remove `BEACON_SHEET_ID` afterwards. While both are set, the Gmail is used.)
-3. In the flow (see below), the **To** of the "Send an email" step must be the bot's Gmail address.
+3. In the flow (see below), the **To** of the "Forward an email" step must be the bot's Gmail address.
 4. Send `/email` to the bot. It shows how many emails it can read and the newest one.
 
 Good to know:
 
 - Company emails are copied to the bot's Gmail this way. Keep that Gmail private.
+- Only emails that arrive while the flow is on are copied. Older ones, or ones missed while it was off for more than 3 hours,
+  are not in the Gmail, so the bot does not know them.
 - The 5-minute removal is not permanent: the copy goes to your *Deleted Items*, where you or IT can still find it. If you would
   rather it be deleted for good, say so and the flow's delete step can be set to permanent.
 - To stop it: https://make.powerautomate.com → *My flows* → "Beacon inbox" → *Turn off*.

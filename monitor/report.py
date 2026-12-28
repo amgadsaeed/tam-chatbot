@@ -776,13 +776,21 @@ def to_html(r):
         (td(f"<b>{e(w['well'])}</b>", "white-space:nowrap;"), td(status(n) or e(w["status"])), td(e(w["values"])))
         for w, n, _ in _all_wells(r)]))
     recs, notes = r.get("sheet") or [], r.get("sheet_notes") or []
-    if recs or notes:                             # last on purpose: it is about the sheet, not about the wells
-        parts.append(h2(f"📋 SCADA sheet: recommended changes ({len(recs)})"))
+    checks = r.get("sheet_checks") or []
+    if recs or notes or checks:                   # last on purpose: it is about the sheet, not about the wells
+        parts.append(h2("📋 SCADA sheet"))
+        if checks:
+            parts.append(f"<p style='{font}margin:4px 0 2px'><b>Checks done this run</b></p>")
+            parts += [f"<div style='{font}margin:2px 0'>✅ {e(c)}</div>" for c in checks]
+        if recs or checks:                        # neither: the check failed, and "0 changes" would read as all good
+            parts.append(f"<p style='{font}margin:14px 0 2px'><b>Recommended changes ({len(recs)})</b></p>")
         if recs:
             parts.append(table(("Change", "Why", ""), [
                 (td(e(x["text"])), td(e(x["why"]) + (f"<br><b>{e(x['state'])}</b>" if x["state"] else "")),
                  td("NEW" if x.get("new") else "", "color:#b42318;font-weight:600;")) for x in recs]))
             parts.append(f"<p style='{font}'>Nothing is changed by itself. Send /sheet to the Telegram bot to apply or ignore each one.</p>")
+        elif checks:
+            parts.append(f"<p style='{font}'>No changes found by these checks.</p>")
         parts += [f"<p style='{font}color:#6b7785'>{e(x)}</p>" for x in notes]
     parts.append(f"<p style='{font}color:#6b7785'>Sent automatically by the ESP monitor bot. "
                  "Use /monitor in Telegram to pause, run now or change settings.</p></body></html>")
