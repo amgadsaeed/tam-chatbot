@@ -29,6 +29,15 @@ def auto_code_for(chat_id, email):
                 and email.strip().lower() == user.lower())
 
 
+def owner_account(chat_id, emails):
+    """The owner's own user, for the first login in the monitor's chat: the linked mailbox, else who gets the reports."""
+    from . import mailer, scheduler
+    if scheduler.CHAT_ID is None or chat_id != scheduler.CHAT_ID:
+        return ""
+    known = [mailbox.linked().lower()] + [x.lower() for x in mailer.recipients()]
+    return next((e.lower() for k in known if k for e in emails if e.lower() == k), "")
+
+
 async def _edit(q, text, kb=None):
     try:
         await q.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
@@ -43,10 +52,10 @@ def _account_view(chat_id):
     saved = state.load()["accounts"].get(str(chat_id), "").lower()
     kb = [[InlineKeyboardButton(("✅ " if a["email"].lower() == saved else "") + (a.get("name") or a["email"]), callback_data=f"a|{i}")]
           for i, a in enumerate(accounts)]
-    if saved:
+    if saved != "ask":
         kb.append([InlineKeyboardButton("❓ Ask me at every login", callback_data="a|ask")])
     return ("<b>👤 Default ProductionLink user for this chat</b>\nUsed without asking at the next login. "
-            "The user of your last successful login is kept automatically."), InlineKeyboardMarkup(kb)
+            "The user you choose at a login is kept automatically."), InlineKeyboardMarkup(kb)
 
 
 async def cmd_account(update, context):
@@ -59,7 +68,7 @@ async def on_account(update, context):
     q, chat = update.callback_query, str(update.effective_chat.id)
     pick, st = q.data.split("|")[1], state.load()
     if pick == "ask":
-        st["accounts"].pop(chat, None)
+        st["accounts"][chat] = "ask"
     else:
         accounts = scheduler.B.load_accounts()
         if int(pick) >= len(accounts):

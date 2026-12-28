@@ -551,17 +551,26 @@ class LoginUI:
         if len(accounts) == 1:
             return accounts[0]
         saved = monitor_state.load()["accounts"].get(str(self.chat_id), "").lower()
+        if not saved:
+            from monitor import links
+            saved = links.owner_account(self.chat_id, [a["email"] for a in accounts])
         mine = next((a for a in accounts if a["email"].lower() == saved), None)
         if mine and not force:
             return mine
         options = [(f"{a.get('name') or 'Account'} — {a['email']}", a) for a in accounts]
-        return await ask_choice(self.bot, self.chat_id, "🔐 Login needed. Which email should I use?", options)
+        account = await ask_choice(self.bot, self.chat_id, "🔐 Login needed. Which email should I use?", options)
+        self._keep(account)                 # already now: a login that is not finished must not ask again
+        return account
+
+    def _keep(self, account):
+        with monitor_state.change() as st:
+            if st["accounts"].get(str(self.chat_id)) != "ask":       # "Ask me at every login" in /account
+                st["accounts"][str(self.chat_id)] = account["email"]
 
     def remember(self, account):
         """Called after a login that worked: this account becomes the default of this Telegram chat."""
         self.auto_used = False
-        with monitor_state.change() as st:
-            st["accounts"][str(self.chat_id)] = account["email"]
+        self._keep(account)
 
     def _auto_code(self):
         """Only for the owner's own chat and the owner's own account. Anyone else must type the code."""

@@ -180,7 +180,8 @@ It asks for one automatic code per login. If no code email arrives in about 100 
 
 ## Default user
 
-The ProductionLink user of the last successful login is kept for each Telegram chat and used without asking next time.
+In the monitor's own chat the bot uses your own user (the one whose email gets the reports) without asking. In other chats it asks
+once and keeps the user you choose.
 `/account` shows it and changes it. The bot has one shared browser login, so a new choice counts from the next login.
 
 ## Link your mailbox (`/email`)
