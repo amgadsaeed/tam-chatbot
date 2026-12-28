@@ -37,6 +37,7 @@ Repository → Settings → Secrets and variables → Actions → New repository
 | `SMTP_USER` | the Gmail address from step 3 |
 | `SMTP_PASS` | the 16-letter app password (no spaces) |
 | `REPORT_TO` | optional — defaults to amgad.saeed@tamoilfield.com; several addresses separated by commas |
+| `BEACON_GMAIL` | optional — set to `1` to read BEACON emails from the Gmail (see *BEACON emails to the bot's Gmail*) |
 
 Then Actions → "Run ESP Telegram Bot 24/7" → Run workflow, to restart the bot with the new secrets.
 The first run starts about a minute after the bot comes online.
@@ -184,32 +185,42 @@ In the monitor's own chat the bot uses your own user (the one whose email gets t
 once and keeps the user you choose.
 `/account` shows it and changes it. The bot has one shared browser login, so a new choice counts from the next login.
 
-## BEACON emails through Power Automate (`/email`)
+## BEACON emails to the bot's Gmail (`/email`)
 
 What it is for: the bot reads the emails to and from beacon@bakerhughes.com without a link to your mailbox. A Power Automate
-flow called "Beacon inbox" copies them into a private Google Sheet, also called "Beacon inbox". The bot only reads that sheet.
-Login codes do not come this way: the bot asks for them on Telegram.
+flow called "Beacon inbox" copies each of those emails to the bot's own Gmail (the same address that sends the reports). The
+bot only reads that Gmail. Login codes do not come this way: the bot asks for them on Telegram.
 
-How the flow works: every hour it takes the BEACON emails of the last 3 hours from your *Inbox* and *Sent Items* and adds one
-row per email. The same email can be there two or three times; the bot counts it once. Google often answers "too many
-requests", so the flow tries again every minute, up to 40 times. A new email can therefore take an hour or more to arrive.
+How the flow works: every hour it takes the BEACON emails of the last 3 hours from your *Inbox* and *Sent Items*. For each one
+it sends a copy to the bot's Gmail — the request forms travel along as the Excel files they are, and a tiny hidden line at the
+top of the copy carries who the email was from and when. **Five minutes later the flow removes that copy from your Sent folder**
+(it moves it to *Deleted Items*, so you can still get it back there for about 30 days). The same email can be copied two or
+three times; the bot counts it once.
 
-Setup on the bot's side (first do *The SCADA sheet* below: it makes the robot user and `GOOGLE_SA_JSON`):
+Why Gmail and not a Google Sheet: an earlier version copied the emails into a Google Sheet, but Google kept answering "too many
+requests" and the emails arrived very slowly. Gmail has none of that limit, and the forms arrive as real Excel files instead of
+being cut into pieces.
 
-1. Open the sheet "Beacon inbox" → *Share* → add the robot user's email address as **Viewer**.
-2. GitHub secret: the part of the sheet's address between `/d/` and `/edit` → `BEACON_SHEET_ID`. Restart the bot.
-3. Send `/email` to the bot. It shows how many emails it can read and the newest one.
+Setup on the bot's side:
+
+1. The bot already has the Gmail from *Make a sender email (Gmail)* above (`SMTP_USER` and `SMTP_PASS`). Nothing new to make.
+   The bot reads the Gmail with the same app password it uses to send — Gmail's IMAP is on by default, so there is nothing to switch on.
+2. Add the GitHub secret `BEACON_GMAIL` with the value `1`. This tells the bot to read BEACON emails from the Gmail. Restart the bot.
+   (If you had the old sheet route, you can remove `BEACON_SHEET_ID` afterwards. While both are set, the Gmail is used.)
+3. In the flow (see below), the **To** of the "Send an email" step must be the bot's Gmail address.
+4. Send `/email` to the bot. It shows how many emails it can read and the newest one.
 
 Good to know:
 
-- Company emails are stored in your Google account this way. Keep the sheet private. If IT says it is not allowed, turn the flow off.
-- Do not rename the headings in row 1. You may delete rows older than 30 days at any time.
+- Company emails are copied to the bot's Gmail this way. Keep that Gmail private.
+- The 5-minute removal is not permanent: the copy goes to your *Deleted Items*, where you or IT can still find it. If you would
+  rather it be deleted for good, say so and the flow's delete step can be set to permanent.
 - To stop it: https://make.powerautomate.com → *My flows* → "Beacon inbox" → *Turn off*.
 - No new emails? Open the flow there and look at *28-day run history*. If your work password changed, press *Fix connection*.
 
 ## Link your mailbox directly (`/email`)
 
-Only if IT allows it. Not needed when the Power Automate sheet above is in use.
+Only if IT allows it. Not needed when the Gmail route above is in use.
 
 What it is for: the ProductionLink login code, and the emails to and from beacon@bakerhughes.com.
 What it can do: only read. It cannot send, change or delete. But Microsoft's permission covers the **whole** mailbox.

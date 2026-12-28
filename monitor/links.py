@@ -9,7 +9,7 @@ import html
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler, CommandHandler
 
-from . import beacon, inbox, mailbox, scada, state
+from . import beacon, gmailbox, inbox, mailbox, scada, state
 
 SHOWN, ROOM = 12, 3400    # recommendations, and characters, in one Telegram message (Telegram allows 4096)
 _linking = False
@@ -81,25 +81,35 @@ async def on_account(update, context):
 
 
 # ----------------------------------------------------------------------------------- /email
+def _beacon_src():
+    """The BEACON-email source in use: the bot's Gmail, else the Power Automate sheet, else (None, '')."""
+    if gmailbox.configured():
+        return gmailbox, "Gmail"
+    if inbox.configured():
+        return inbox, "Power Automate sheet"
+    return None, ""
+
+
 def _inbox_view():
-    """BEACON emails through the Power Automate sheet. Reads the sheet, so it runs in a thread."""
+    """BEACON emails copied to the bot's Gmail or the Power Automate sheet. Reads them, so it runs in a thread."""
+    src, kind = _beacon_src()
     try:
-        mails, bad = inbox.beacon_mails()
+        mails, bad = src.beacon_mails()
         last = f"The newest is from {mails[-1]['time'][:16].replace('T', ' ')} UTC: {html.escape(mails[-1]['subject'][:100])}" if mails else \
             "None yet: they come in when the flow has copied the first email."
-        text = f"✅ Connected. Emails of the last 30 days: {len(mails)}. {last}" + (f"\n⚠️ {bad} row(s) have no readable time." if bad else "")
+        text = f"✅ Connected. Emails of the last 30 days: {len(mails)}. {last}" + (f"\n⚠️ {bad} without a readable time." if bad else "")
     except Exception as e:
         text = f"❌ {html.escape(str(e)[:300])}"
-    return ("<b>📧 BEACON emails (Power Automate sheet)</b>\n" + text + "\n\nLogin codes do not come this way: "
+    return (f"<b>📧 BEACON emails ({kind})</b>\n" + text + "\n\nLogin codes do not come this way: "
             "I ask for them here."), None
 
 
 def _email_view():
-    if inbox.configured() and not mailbox.configured():
+    if _beacon_src()[0] and not mailbox.configured():
         return _inbox_view()
     if not mailbox.configured():
-        return ("<b>📧 Mailbox link</b>\nNot set up yet. For the BEACON emails through Power Automate the secret BEACON_SHEET_ID is missing; "
-                "for a direct mailbox link MS_CLIENT_ID and MS_TENANT_ID. "
+        return ("<b>📧 Mailbox link</b>\nNot set up yet. For the BEACON emails the secret BEACON_GMAIL (Gmail route) or "
+                "BEACON_SHEET_ID (Power Automate sheet) is missing; for a direct mailbox link MS_CLIENT_ID and MS_TENANT_ID. "
                 "The steps are in docs/MONITOR_SETUP.md."), None
     user, st = mailbox.linked(), state.load()
     if not user:
@@ -147,16 +157,17 @@ def _check(pl_wells, pl_before):
     if not rows:
         raise scada.SheetError("no tab with the columns Well and Modem SN was found")
     user = mailbox.linked()
-    if inbox.configured():                       # emails copied to a Google Sheet by Power Automate
+    src, _kind = _beacon_src()
+    if src:                                       # BEACON emails copied by Power Automate (to the bot's Gmail or a sheet)
         from . import mailer
         try:
-            mails, bad = inbox.beacon_mails()
+            mails, bad = src.beacon_mails()
             own = {a.split("@")[-1].lower() for a in mailer.recipients()} - {"gmail.com"}
             facts, unclear = beacon.read_mails(mails, *own)
             if mails and not any(m["sender"].lower().split("@")[-1] in own for m in mails):
-                notes.append("No request from your team is in the Beacon inbox sheet yet, only other emails.")
+                notes.append("No request from your team is among the BEACON emails yet, only other emails.")
             if bad:
-                notes.append(f"{bad} row(s) of the Beacon inbox sheet have no readable time and were left out.")
+                notes.append(f"{bad} BEACON email(s) had no readable time and were left out.")
         except Exception as e:
             notes.append(f"The BEACON emails were not checked: {str(e)[:200]}")
     elif user:
