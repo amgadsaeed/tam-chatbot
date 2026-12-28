@@ -141,6 +141,7 @@ def plain(body):
     text = (body or {}).get("content") or ""
     if (body or {}).get("contentType", "").lower() == "html":
         text = re.sub(r"(?is)<(style|script|head)\b.*?</\1>", " ", text)
+        text = re.sub(r"\s*[\r\n]+\s*", " ", text)        # Outlook breaks the source lines in the middle of a sentence
         text = re.sub(r"(?i)<hr\b[^>]*>", "\n" + "_" * 32 + "\n", text)
         text = re.sub(r"(?i)<br\s*/?>|</(?:p|div|li|tr|h\d|td)>", "\n", text)
         text = html.unescape(re.sub(r"<[^>]+>", "", text))

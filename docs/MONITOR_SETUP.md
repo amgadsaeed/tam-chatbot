@@ -184,7 +184,32 @@ In the monitor's own chat the bot uses your own user (the one whose email gets t
 once and keeps the user you choose.
 `/account` shows it and changes it. The bot has one shared browser login, so a new choice counts from the next login.
 
-## Link your mailbox (`/email`)
+## BEACON emails through Power Automate (`/email`)
+
+What it is for: the bot reads the emails to and from beacon@bakerhughes.com without a link to your mailbox. A Power Automate
+flow called "Beacon inbox" copies them into a private Google Sheet, also called "Beacon inbox". The bot only reads that sheet.
+Login codes do not come this way: the bot asks for them on Telegram.
+
+How the flow works: every hour it takes the BEACON emails of the last 3 hours from your *Inbox* and *Sent Items* and adds one
+row per email. The same email can be there two or three times; the bot counts it once. Google often answers "too many
+requests", so the flow tries again every minute, up to 40 times. A new email can therefore take an hour or more to arrive.
+
+Setup on the bot's side (first do *The SCADA sheet* below: it makes the robot user and `GOOGLE_SA_JSON`):
+
+1. Open the sheet "Beacon inbox" → *Share* → add the robot user's email address as **Viewer**.
+2. GitHub secret: the part of the sheet's address between `/d/` and `/edit` → `BEACON_SHEET_ID`. Restart the bot.
+3. Send `/email` to the bot. It shows how many emails it can read and the newest one.
+
+Good to know:
+
+- Company emails are stored in your Google account this way. Keep the sheet private. If IT says it is not allowed, turn the flow off.
+- Do not rename the headings in row 1. You may delete rows older than 30 days at any time.
+- To stop it: https://make.powerautomate.com → *My flows* → "Beacon inbox" → *Turn off*.
+- No new emails? Open the flow there and look at *28-day run history*. If your work password changed, press *Fix connection*.
+
+## Link your mailbox directly (`/email`)
+
+Only if IT allows it. Not needed when the Power Automate sheet above is in use.
 
 What it is for: the ProductionLink login code, and the emails to and from beacon@bakerhughes.com.
 What it can do: only read. It cannot send, change or delete. But Microsoft's permission covers the **whole** mailbox.

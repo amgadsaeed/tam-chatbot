@@ -145,7 +145,7 @@ def _confirms(text):
     return any(_DONE.search(s) and not _NOT_YET.search(_DONE.sub("", s)) for s in re.split(r"(?<=[.!?])\s+|\n|, | but ", text))
 
 
-def read_mails(msgs, own_domain):
+def read_mails(msgs, *own_domains):
     """(facts, unclear). Later messages of a conversation replace earlier values; a BEACON 'done' confirms what was
     asked before it. unclear: conversations about modules in which nothing could be read."""
     convs = {}
@@ -163,10 +163,11 @@ def read_mails(msgs, own_domain):
                     for f in got.values():
                         f["confirmed"] = True
                 continue
-            if not sender.endswith("@" + own_domain.lower()):
+            if sender.split("@")[-1] not in [d.lower() for d in own_domains]:
                 continue
-            new = _request(m)
-            if not new and _DETAIL.search(new_text(m["text"])):      # a serial number or port we could not place
+            # an attached form that could not be read completely: a person has to look, half a setup would be wrong
+            new = [] if m.get("partial") else _request(m)
+            if m.get("partial") or not new and _DETAIL.search(new_text(m["text"])):      # a serial number or port we could not place
                 unclear.append({"time": m["time"], "subject": m["subject"]})
             elif not new and _TOPIC.search(m["subject"] + "\n" + new_text(m["text"])):
                 topic = topic or m

@@ -362,10 +362,11 @@ def _token():
     return cred.token
 
 
-def _call(method, path, token, **kw):
-    r = httpx.request(method, API + os.environ["SCADA_SHEET_ID"].strip() + path, headers={"Authorization": f"Bearer {token}"}, timeout=60, **kw)
+def _call(method, path, token, sheet="", **kw):
+    r = httpx.request(method, API + (sheet or os.environ["SCADA_SHEET_ID"].strip()) + path, headers={"Authorization": f"Bearer {token}"}, timeout=60, **kw)
     if r.status_code == 403:
-        raise SheetError("Google refused: share the sheet with the service account's email address (as Editor)")
+        raise SheetError(f"Google refused: share the {'Beacon inbox' if sheet else 'SCADA'} sheet with the service account's email address (as "
+                         f"{'Viewer' if sheet else 'Editor'})")
     if r.status_code >= 400:
         raise SheetError(f"Google Sheets answered {r.status_code}")
     return r.json()

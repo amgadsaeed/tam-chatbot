@@ -9,7 +9,7 @@ import html
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler, CommandHandler
 
-from . import beacon, mailbox, scada, state
+from . import beacon, inbox, mailbox, scada, state
 
 SHOWN, ROOM = 12, 3400    # recommendations, and characters, in one Telegram message (Telegram allows 4096)
 _linking = False
@@ -81,9 +81,25 @@ async def on_account(update, context):
 
 
 # ----------------------------------------------------------------------------------- /email
+def _inbox_view():
+    """BEACON emails through the Power Automate sheet. Reads the sheet, so it runs in a thread."""
+    try:
+        mails, bad = inbox.beacon_mails()
+        last = f"The newest is from {mails[-1]['time'][:16].replace('T', ' ')} UTC: {html.escape(mails[-1]['subject'][:100])}" if mails else \
+            "None yet: they come in when the flow has copied the first email."
+        text = f"✅ Connected. Emails of the last 30 days: {len(mails)}. {last}" + (f"\n⚠️ {bad} row(s) have no readable time." if bad else "")
+    except Exception as e:
+        text = f"❌ {html.escape(str(e)[:300])}"
+    return ("<b>📧 BEACON emails (Power Automate sheet)</b>\n" + text + "\n\nLogin codes do not come this way: "
+            "I ask for them here."), None
+
+
 def _email_view():
+    if inbox.configured() and not mailbox.configured():
+        return _inbox_view()
     if not mailbox.configured():
-        return ("<b>📧 Mailbox link</b>\nNot set up yet: the secrets MS_CLIENT_ID and MS_TENANT_ID are missing. "
+        return ("<b>📧 Mailbox link</b>\nNot set up yet. For the BEACON emails through Power Automate the secret BEACON_SHEET_ID is missing; "
+                "for a direct mailbox link MS_CLIENT_ID and MS_TENANT_ID. "
                 "The steps are in docs/MONITOR_SETUP.md."), None
     user, st = mailbox.linked(), state.load()
     if not user:
@@ -101,7 +117,7 @@ def _email_view():
 
 async def cmd_email(update, context):
     if _mine(update):
-        text, kb = _email_view()
+        text, kb = await asyncio.to_thread(_email_view)
         await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -131,13 +147,25 @@ def _check(pl_wells, pl_before):
     if not rows:
         raise scada.SheetError("no tab with the columns Well and Modem SN was found")
     user = mailbox.linked()
-    if user:
+    if inbox.configured():                       # emails copied to a Google Sheet by Power Automate
+        from . import mailer
+        try:
+            mails, bad = inbox.beacon_mails()
+            own = {a.split("@")[-1].lower() for a in mailer.recipients()} - {"gmail.com"}
+            facts, unclear = beacon.read_mails(mails, *own)
+            if mails and not any(m["sender"].lower().split("@")[-1] in own for m in mails):
+                notes.append("No request from your team is in the Beacon inbox sheet yet, only other emails.")
+            if bad:
+                notes.append(f"{bad} row(s) of the Beacon inbox sheet have no readable time and were left out.")
+        except Exception as e:
+            notes.append(f"The BEACON emails were not checked: {str(e)[:200]}")
+    elif user:
         try:
             facts, unclear = beacon.read_mails(mailbox.beacon_mails(), user.split("@")[-1])
         except Exception as e:
             notes.append(f"The BEACON emails were not checked: {str(e)[:200]}")
     else:
-        notes.append("The BEACON emails were not checked: the mailbox is not linked (send /email to the bot).")
+        notes.append("The BEACON emails were not checked: the mailbox is not linked and there is no Beacon inbox sheet (send /email to the bot).")
     return scada.recommend(rows, pl_wells, facts, unclear, pl_before), notes
 
 
