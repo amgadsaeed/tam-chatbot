@@ -69,6 +69,7 @@ jobs:
           GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
           SCADA_SHEET_ID: ${{ secrets.SCADA_SHEET_ID }}
           BEACON_SHEET_ID: ${{ secrets.BEACON_SHEET_ID }}
+          BEACON_GMAIL: ${{ secrets.BEACON_GMAIL }}
         run: |
           timeout 19500s python -u bot.py || true
 
