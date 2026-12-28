@@ -12,7 +12,7 @@ import calendar
 import itertools
 import nest_asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, timezone
 from zoneinfo import ZoneInfo
 from PIL import Image
 import openpyxl
@@ -27,6 +27,7 @@ from telegram.ext import (
 from playwright.async_api import async_playwright
 from google import genai
 from google.genai import types
+from monitor import state as monitor_state
 
 nest_asyncio.apply()
 
@@ -536,15 +537,43 @@ class LoginUI:
     def __init__(self, bot, chat_id):
         self.bot = bot
         self.chat_id = chat_id
+        self.account = None
+        self.code_since = None      # when the automatic login code was asked for
+        self.auto_used = False      # one automatic code per login, then a person decides
 
-    async def choose_account(self):
+    async def choose_account(self, force=False):
+        """The account this chat used last time, without asking. force=True always asks."""
+        self.account = await self._pick_account(force)
+        return self.account
+
+    async def _pick_account(self, force):
         accounts = load_accounts()
         if len(accounts) == 1:
             return accounts[0]
+        saved = monitor_state.load()["accounts"].get(str(self.chat_id), "").lower()
+        mine = next((a for a in accounts if a["email"].lower() == saved), None)
+        if mine and not force:
+            return mine
         options = [(f"{a.get('name') or 'Account'} — {a['email']}", a) for a in accounts]
         return await ask_choice(self.bot, self.chat_id, "🔐 Login needed. Which email should I use?", options)
 
+    def remember(self, account):
+        """Called after a login that worked: this account becomes the default of this Telegram chat."""
+        self.auto_used = False
+        with monitor_state.change() as st:
+            st["accounts"][str(self.chat_id)] = account["email"]
+
+    def _auto_code(self):
+        """Only for the owner's own chat and the owner's own account. Anyone else must type the code."""
+        from monitor import links
+        return links.auto_code_for(self.chat_id, (self.account or {}).get("email", ""))
+
     async def confirm_mfa_email(self, shown_text):
+        self.code_since = None
+        if not self.auto_used and self._auto_code():
+            self.auto_used = True
+            self.code_since = datetime.now(timezone.utc)
+            return True
         return await ask_choice(
             self.bot,
             self.chat_id,
@@ -553,6 +582,18 @@ class LoginUI:
         )
 
     async def ask_code(self):
+        since, self.code_since = self.code_since, None       # one automatic try, then the user is asked
+        if since:
+            from monitor import mailbox
+            try:
+                code = await asyncio.to_thread(mailbox.wait_for_code, since)
+                problem = "" if code else "no code email arrived"
+            except Exception as e:
+                code, problem = "", str(e)[:200]
+            await self.bot.send_message(self.chat_id, "🔑 Logging in to ProductionLink with the code from your mailbox."
+                                        if code else f"⚠️ I could not read the login code from your mailbox: {problem}.")
+            if code:
+                return code
         return await ask_text(
             self.bot,
             self.chat_id,
@@ -646,10 +687,12 @@ async def click_back(page):
 
 async def okta_login(page, ui, notify):
     account = None
-    attempts = {"password": 0, "code": 0}
+    attempts = {"password": 0, "code": 0, "send": 0}
 
     for _ in range(150):
         if await logged_in(page):
+            if account:
+                ui.remember(account)
             await notify("✅ Login completed")
             return
 
@@ -692,7 +735,7 @@ async def okta_login(page, ui, notify):
             await asyncio.sleep(3)
             err = await error_text(page)
             if err:
-                raise Exception(f"Login failed: {err}")
+                raise Exception(f"Login failed: {err} (account {email}; /account changes it)")
 
         elif state == "mfa_send":
             try:
@@ -700,13 +743,16 @@ async def okta_login(page, ui, notify):
             except Exception:
                 shown = "(could not read the masked email from the page)"
             if await ui.confirm_mfa_email(shown):
+                attempts["send"] += 1
+                if attempts["send"] > 3:
+                    raise Exception("Login did not complete: the page asked to send the code again and again; stopped.")
                 await notify("📨 Requesting the verification code...")
                 await page.locator(MFA_SEND).first.click()
                 await asyncio.sleep(3)
             else:
                 await notify("↩️ Going back to choose another email...")
                 await click_back(page)
-                account = await ui.choose_account()
+                account = await ui.choose_account(force=True)
                 await notify(f"👤 Using account: {account['email']}")
 
         elif state == "mfa_code":

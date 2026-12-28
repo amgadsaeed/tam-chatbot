@@ -16,7 +16,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 
 from . import analyze as A
-from . import mailer, report, state
+from . import links, mailer, report, state
 from .export_flow import export_company_zip
 from .screenshots import capture_charts, sizes
 
@@ -215,9 +215,14 @@ async def run_once(bot, reason="scheduled"):
                 r["charts"], r["chart_px"] = {w: os.path.basename(p) for w, p in charts.items()}, sizes(charts)
                 await notify(f"📷 {len(charts)} of {len(want)} charts ready")
                 page_pic = os.path.join(work, "charts_error.png")
-                if len(want) - len(charts) >= 3 and os.path.exists(page_pic):    # most likely the page changed: show it
+                tried = [w for w in want if w not in r["missing_wells"]]       # a missing well may simply have no chart
+                if sum(w not in charts for w in tried) >= 3 and os.path.exists(page_pic):    # most likely the page changed: show it
                     shot = page_pic
             clock.append(time.monotonic())
+            try:
+                fresh = await asyncio.wait_for(links.check_for_report(r, wells, notify), 240)
+            except Exception as e:                       # the report never waits for, or fails on, the sheet
+                fresh, r["sheet_notes"] = [], [f"The SCADA sheet was not checked: {str(e)[:200] or 'it took too long'}"]
             text = report.to_telegram(r)
             if warns:
                 text = "⚠️ " + html.escape(" ".join(warns)) + "\n\n" + text
@@ -228,6 +233,7 @@ async def run_once(bot, reason="scheduled"):
                        + (f"{len(r['stopped'])} stopped, " if r["stopped"] else "")
                        + (f"{n_new} with something new" if n_new else "nothing new"))
             await _deliver(bot, notify, r, text, xlsx, charts, subject, shot)
+            await links.announce(bot, CHAT_ID, fresh)
 
             mins = [(b - a) / 60 for a, b in zip(clock, clock[1:])]
             took = (f"{(time.monotonic() - clock[0]) / 60:.1f} min: export {mins[0]:.1f}, analysis {mins[1]:.1f}, "
@@ -356,7 +362,8 @@ def _panel(st):
         f"Next run: {next_run_text(st)}\n"
         f"Reports go to: {_where_to(st)}\n"
         f"1-day charts: {'on' if st['charts_on'] else 'off'}\n"
-        "<i>Login codes and errors always come here.</i>"
+        "<i>Login codes and errors always come here.</i>\n"
+        "/account default user · /email mailbox link · /sheet SCADA sheet"
     )
     sw = lambda on, name: f"{'✅' if on else '⬜'} {name}"  # noqa: E731
     kb = [
@@ -495,4 +502,4 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def monitor_handlers():
     return [CommandHandler("monitor", cmd_monitor), CommandHandler("monitor_set", cmd_set),
-            CallbackQueryHandler(on_button, pattern=r"^m\|")]
+            CallbackQueryHandler(on_button, pattern=r"^m\|"), *links.handlers()]

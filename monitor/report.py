@@ -78,7 +78,10 @@ SECTIONS = {
     "pipvib": ("↕️", "PIP and vibration start/stop changes", "blue", ""),
     "chronic": ("🧰", "Long-standing gauge problems (whole period)", "grey", "long-standing"),
 }
-CHART_SECTIONS = ("comms", "gaps", "lost", "nopower", "changes")   # plus every well that stopped or restarted
+# Every section gets charts. Most urgent first, so a limit drops the least urgent wells; missing wells last, because
+# ProductionLink may not have a chart for them.
+CHART_SECTIONS = ("stopped", "restarted", "comms", "gaps", "lost", "nopower", "changes", "trends", "zero", "frozen", "sd", "dt",
+                  "sensor", "pipvib", "chronic", "missing")
 CODE_COLOR = {"stopped": "red", "restarting": "yellow", "running": "green", "nodata": "dark", "missing": "dark", "unknown": "grey"}
 CODE_ORDER = {"stopped": 0, "restarting": 1, "nodata": 2, "missing": 3, "unknown": 4, "running": 5}
 
@@ -354,10 +357,9 @@ def sections(r):
 
 
 def chart_wells(r):
-    """Wells that get a 1-day ProductionLink chart: stopped or restarted, restart attempts, no data, gaps, readings
-    lost, sudden changes."""
+    """Wells that get a 1-day ProductionLink chart: every well named in any section, most urgent first."""
     secs = dict(sections(r))
-    return list(dict.fromkeys(x["well"] for s in ("stopped", "restarted", *CHART_SECTIONS) for x in secs.get(s, [])))
+    return list(dict.fromkeys(x["well"] for s in CHART_SECTIONS for x in secs.get(s, [])))
 
 
 def glance(r, secs=None):
@@ -773,6 +775,15 @@ def to_html(r):
     parts.append(h2("All wells") + table(("Well", "Status", "Latest values"), [
         (td(f"<b>{e(w['well'])}</b>", "white-space:nowrap;"), td(status(n) or e(w["status"])), td(e(w["values"])))
         for w, n, _ in _all_wells(r)]))
+    recs, notes = r.get("sheet") or [], r.get("sheet_notes") or []
+    if recs or notes:                             # last on purpose: it is about the sheet, not about the wells
+        parts.append(h2(f"📋 SCADA sheet: recommended changes ({len(recs)})"))
+        if recs:
+            parts.append(table(("Change", "Why", ""), [
+                (td(e(x["text"])), td(e(x["why"]) + (f"<br><b>{e(x['state'])}</b>" if x["state"] else "")),
+                 td("NEW" if x.get("new") else "", "color:#b42318;font-weight:600;")) for x in recs]))
+            parts.append(f"<p style='{font}'>Nothing is changed by itself. Send /sheet to the Telegram bot to apply or ignore each one.</p>")
+        parts += [f"<p style='{font}color:#6b7785'>{e(x)}</p>" for x in notes]
     parts.append(f"<p style='{font}color:#6b7785'>Sent automatically by the ESP monitor bot. "
                  "Use /monitor in Telegram to pause, run now or change settings.</p></body></html>")
     return "".join(parts)

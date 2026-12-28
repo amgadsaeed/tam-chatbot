@@ -13,9 +13,10 @@ from PIL import Image
 from .analyze import _norm
 
 PERIOD = "1 D"
-TABS = max(1, int(os.environ.get("MONITOR_CHART_TABS", "3")))      # wells opened at the same time
-MAX_WELLS = int(os.environ.get("MONITOR_CHART_MAX_WELLS", "30"))
-MAX_MINUTES = float(os.environ.get("MONITOR_CHART_MAX_MIN", "12"))
+TABS = max(1, int(os.environ.get("MONITOR_CHART_TABS", "6")))      # wells opened at the same time (11 charts took about 90 s with 3)
+MAX_WELLS = int(os.environ.get("MONITOR_CHART_MAX_WELLS", "60"))
+MAX_MINUTES = float(os.environ.get("MONITOR_CHART_MAX_MIN", "8"))
+FEWER_TABS = 3             # second round, when some wells failed with all tabs
 WELL_TIMEOUT = 150         # seconds for one try at one well
 MAX_WIDTH = 1800
 MAX_TOTAL_MB = 14          # all charts of one report; mail servers refuse about 20 to 25 MB, and email adds a third
@@ -33,8 +34,11 @@ class LoginNeeded(Exception):
 
 class NoLogin:
     """Stands in for the Telegram login questions, so the chart step never types a password or asks for a code."""
-    async def choose_account(self):
+    async def choose_account(self, force=False):
         raise LoginNeeded("ProductionLink asked for a new login")
+
+    def remember(self, account):
+        pass
 
     async def confirm_mfa_email(self, shown_text):
         raise LoginNeeded("ProductionLink asked for a new login")
@@ -148,7 +152,7 @@ async def _one(B, page, well, path):
 
 
 class _Job:
-    """One chart round. First several tabs side by side, then whatever failed once more, one well at a time."""
+    """One chart round. First all tabs side by side; what failed again with fewer tabs; the rest one well at a time."""
 
     def __init__(self, B, wells, out_dir, notify, end):
         self.B, self.wells, self.out_dir, self.notify, self.end = B, wells, out_dir, notify, end
@@ -159,8 +163,9 @@ class _Job:
 
     async def take(self, page, w):
         path = os.path.join(self.out_dir, file_name(w))
+        left = self.end - time.monotonic()
         try:
-            await asyncio.wait_for(_one(self.B, page, w, path), WELL_TIMEOUT)
+            await asyncio.wait_for(_one(self.B, page, w, path), min(WELL_TIMEOUT, left))
             self.ok[w] = path
             self.bad.pop(w, None)
             await self.say()
@@ -169,6 +174,8 @@ class _Job:
             self.bad[w] = self.stop = "ProductionLink asked for a new login"
         except asyncio.TimeoutError:
             self.bad[w] = "took too long to open"
+            if left < WELL_TIMEOUT:
+                self.bad[w] = self.stop = "time limit reached"
         except Exception as e:
             self.bad[w] = str(e).split("\n")[0][:120] or e.__class__.__name__
         try:                                      # keep what the page looked like, then start clean for the next well
@@ -237,11 +244,16 @@ async def capture_charts(B, wells, out_dir, notify, max_minutes=None, max_wells=
             for _ in range(min(tabs or TABS, len(wells)) - 1):
                 pages.append(await page.context.new_page())
             await job.round(pages, wells, 2 * len(pages))
-            again = [w for w in reversed(wells) if w not in job.ok]      # not the same bad wells first again
-            if again and not job.stop:            # tabs can disturb each other: the rest one by one in a single tab
-                for p in pages[1:]:
+            for n in (FEWER_TABS, 1):             # tabs can slow down or disturb each other
+                again = [w for w in reversed(wells) if w not in job.ok]      # not the same bad wells first again
+                if not again or job.stop:
+                    break
+                if n > 1 and (len(pages) <= n or len(again) <= n or not job.ok):
+                    continue                      # few wells left, or nothing worked at all: straight to one by one
+                for p in pages[n:]:
                     await p.close()
-                await job.round(pages[:1], again, STOP_AFTER)
+                pages = pages[:n]
+                await job.round(pages, again, STOP_AFTER if n == 1 else 2 * n)
     except Exception as e:
         job.stop = job.stop or str(e).split("\n")[0][:120] or e.__class__.__name__
     ok = {w: job.ok[w] for w in wells if w in job.ok}

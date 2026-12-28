@@ -9,7 +9,7 @@ Copy these into the `tam-chatbot` repository (same folders) and commit to `main`
 
 - `bot.py` (small changes at the top, in `browser_page`, `handle_request` and the last lines)
 - the whole `monitor/` folder
-- `requirements.txt` (adds `pandas` and `python-calamine`)
+- `requirements.txt` (adds the packages the monitor needs)
 - `.github/workflows/run_bot.yml` (keeps the monitor settings between restarts, passes the new secrets)
 - optional: `tests/` and `docs/`
 
@@ -78,15 +78,14 @@ Only your chat (MONITOR_CHAT_ID) can use these buttons.
 
 ## 1-day charts
 
-For every well that stopped or restarted, or has restart attempts, no data, data gaps, readings lost or sudden changes,
-the bot opens the well in ProductionLink, presses **1 D** and attaches the chart (`WELL_1D.jpg`). ProductionLink's 1 D view
-runs from yesterday 00:00 to now, so it shows 24 to 48 hours. Three tabs work side by side; wells that fail are tried once
-more, one at a time in a single tab. Well requests to the bot wait until the charts are done.
+For every well named in any section of the report (all except *All wells*), most urgent first, the bot opens the well in ProductionLink, presses **1 D** and attaches the chart (`WELL_1D.jpg`). ProductionLink's 1 D view
+runs from yesterday 00:00 to now, so it shows 24 to 48 hours. Six tabs work side by side. If wells fail, the bot tries them
+again with three tabs, then one at a time. Well requests to the bot wait until the charts are done.
 A chart is only attached when the name in the chart's header is the right well and the period is the 1 D view. Charts that
 could not be taken are listed at the end of the report with the reason; the report is sent anyway. If 3 or more fail, a
 picture of the ProductionLink page (`charts_error.png`) comes with the report. `/monitor` shows how long the last run took, step by step.
-Limits (environment variables in the workflow): `MONITOR_CHART_TABS` (3; use 1 if tabs disturb each other),
-`MONITOR_CHART_MAX_WELLS` (30), `MONITOR_CHART_MAX_MIN` (12).
+Limits (environment variables in the workflow): `MONITOR_CHART_TABS` (6; use 3 or 1 if many charts fail),
+`MONITOR_CHART_MAX_WELLS` (60), `MONITOR_CHART_MAX_MIN` (8). At the time limit the report goes out with the charts that are ready.
 
 ## How the report is laid out
 
@@ -175,6 +174,62 @@ updates. To change the wait, set the `MONITOR_EXPORT_WAIT_MIN` environment varia
 The bot reuses its saved ProductionLink login. When Okta asks for a code (usually only after the
 login expires), the bot messages you on Telegram — open the email from Okta and send the 6-digit code to
 the bot within 5 minutes. If you miss it, that run fails and it tries again 20 minutes later.
+
+With the mailbox linked and *automatic code* on (next chapter), the bot reads the code by itself and only tells you.
+It asks for one automatic code per login. If no code email arrives in about 100 seconds, or the code is refused, it asks you as before.
+
+## Default user
+
+The ProductionLink user of the last successful login is kept for each Telegram chat and used without asking next time.
+`/account` shows it and changes it. The bot has one shared browser login, so a new choice counts from the next login.
+
+## Link your mailbox (`/email`)
+
+What it is for: the ProductionLink login code, and the emails to and from beacon@bakerhughes.com.
+What it can do: only read. It cannot send, change or delete. But Microsoft's permission covers the **whole** mailbox.
+
+Before you start: check that the GitHub repository is **private**, and ask IT whether this is allowed. An automatic
+login code means the second login step no longer needs a person.
+
+1. Open https://entra.microsoft.com → *App registrations* → *New registration*. Name: "ESP monitor".
+   Account type: *this organization only*. No redirect address. (If the page is blocked for you, IT has to do steps 1 to 3.)
+2. In the app: *Authentication* → *Allow public client flows* → **Yes** → Save.
+3. *API permissions* → *Add* → *Microsoft Graph* → *Delegated* → `Mail.Read` → Add. If it says that admin consent is
+   needed, IT presses *Grant admin consent*. No client secret is needed.
+4. From the app's *Overview* page copy two values into GitHub secrets: *Application (client) ID* → `MS_CLIENT_ID`,
+   *Directory (tenant) ID* → `MS_TENANT_ID`. Restart the bot.
+5. Send `/email` to the bot → **🔗 Link my mailbox** → open the page, type the code, sign in with your work email.
+6. Optional: press **🔑 Turn automatic code on**. It works only in the monitor's own chat and only for the user whose
+   email is the linked mailbox.
+
+The link is stored encrypted together with the monitor settings. The code itself is never stored or shown.
+To end it: `/email` → *Remove the link*, and remove the app at https://myapps.microsoft.com.
+If the link is not used for 90 days, or your password changes, link again.
+
+## The SCADA sheet (`/sheet`)
+
+With every report the bot compares the SCADA Modules sheet with (1) the list of wells in ProductionLink and (2) the last 30 days
+of BEACON emails, including the attached request forms. The recommended changes are the **last** part of the email. New
+ones also come on Telegram with an **Apply** and an **Ignore** button. Nothing is written until you press Apply.
+
+- The last name in the *Well* cell is the module's well now. A moved module gets the new well added at the end; the history stays.
+- A removed well becomes *Inactive*. Rows are never deleted. A well must be missing from ProductionLink in two runs first.
+- On the Khalda tab ProductionLink decides about Online and Inactive, because an email can be weeks old.
+- If a well got another module, the bot also recommends *Inactive* for the old module's row.
+- An email the bot cannot read for certain is listed as "Please check this email by hand", without an Apply button.
+- Changes of drive, switchboard or connection can only come from the emails: the ProductionLink export does not show them.
+- Each line says "confirmed by BEACON" or "asked, not confirmed yet".
+- Only the Khalda tab is compared with ProductionLink. Emails are used for all tabs.
+- Before writing, the bot checks that the well name and the old values are still the same. If somebody changed the row meanwhile, it writes nothing.
+
+Setup:
+
+1. Open https://console.cloud.google.com → make a project → *APIs & Services* → enable **Google Sheets API**.
+2. *Credentials* → *Create credentials* → *Service account* (a robot user with its own email address) → open it → *Keys* →
+   *Add key* → JSON. A file is downloaded. Keep it private.
+3. In the sheet press *Share* and add the service account's email address as **Editor**.
+4. GitHub secrets: the whole text of the JSON file → `GOOGLE_SA_JSON`; the part of the sheet's address between `/d/` and
+   `/edit` → `SCADA_SHEET_ID`. Restart the bot, delete the downloaded file, press **🔄 Run now**.
 
 ## If a run fails
 

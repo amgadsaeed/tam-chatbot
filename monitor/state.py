@@ -2,10 +2,14 @@
 import copy
 import json
 import os
+import threading
+from contextlib import contextmanager
 
 from .analyze import DEFAULT_LIMITS
 
 STATE_FILE = os.environ.get("MONITOR_STATE_FILE", "monitor_state.json")
+
+LOCK = threading.RLock()
 
 DEFAULTS = {
     "paused": False,
@@ -18,6 +22,15 @@ DEFAULTS = {
     "last_run": None,          # ISO time (Cairo) of the last finished run
     "last_result": "",         # short text: ok / error message
     "keys": [],                # items reported last time (for NEW markers)
+    "accounts": {},            # Telegram chat id -> ProductionLink email used by default
+    "mail_key": "",            # mailbox link (encrypted) and its address
+    "mail_user": "",
+    "auto_code": False,        # take the login code from the linked mailbox
+    "pl_wells": [],            # ProductionLink's list of wells in the last run
+    "pl_prev": None,           # and in the run before that
+    "sheet_recs": [],          # recommended changes to the SCADA sheet
+    "sheet_seen": [],          # ids already announced
+    "sheet_ignored": [],       # ids the user does not want to see again
     "last_report_text": "",    # last Telegram summary, for the "Last report" button
 }
 
@@ -38,7 +51,17 @@ def load(path=STATE_FILE):
 
 
 def save(st, path=STATE_FILE):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, indent=1, default=str)
-    os.replace(tmp, path)
+    with LOCK:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=1, default=str)
+        os.replace(tmp, path)
+
+
+@contextmanager
+def change():
+    """Load, change, save in one go, so that a background step and a pressed button cannot undo each other."""
+    with LOCK:
+        st = load()
+        yield st
+        save(st)
