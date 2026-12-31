@@ -156,15 +156,15 @@ def _checklist(rows, pl_wells, mail_count, facts):
     mail_count: number of BEACON emails read, or None if they were not checked this run."""
     home = scada._tab_for("KHALDA PETROLEUM COMPANY", rows)
     out = [f"Loaded the SCADA sheet — {len(rows)} module rows"
-           + (f", {sum(r['tab'] == home for r in rows)} of them in the {home} tab" if home else "")]
+           + (f" — {sum(r['tab'] == home for r in rows)} of them in the {home} tab" if home else "")]
     if pl_wells and home:
         out.append(f"Compared well names and Online/Inactive status with ProductionLink — {len(pl_wells)} wells")
     if mail_count is not None:
         out.append("Read the BEACON emails of the last 30 days — " + (f"{mail_count} found" if mail_count else "none found"))
     asked = len({scada.well_key(f["well"]) for f in facts})
     if asked:
-        out.append("Compared the sheet with what those emails ask for (status, Modem SN, SIM, sensor, drive, RTU, IP, "
-                   f"where given) — {asked} wells")
+        out.append(f"Compared the sheet with what those emails ask for — {asked} wells — "
+                   "Status, Modem SN, SIM, sensor, drive, RTU, IP (where given)")
     return out
 
 
@@ -250,14 +250,16 @@ def _sheet_view(recs, word="", note=""):
     else:
         lines, kb = [], []
         for i, x in enumerate(recs[:SHOWN], 1):           # the whole text: nobody should approve what they cannot see
-            line = f"<b>{i}.</b> {html.escape(x['text'])}\n<i>{html.escape(x['why'][:120])}{' — ' + x['state'] if x['state'] else ''}</i>"
+            head, *todo = [html.escape(t) for t in scada.steps(x["text"])]
+            line = "\n".join([f"<b>{i}. {head}</b>"] + [f"   • {t}" for t in todo] + ["", f"<i>Why: {html.escape(x['why'][:120])}</i>"]
+                             + ([f"<i>{html.escape(x['state'][:1].upper() + x['state'][1:])}</i>"] if x["state"] else []))
             if lines and sum(map(len, lines)) + len(line) > ROOM:
                 break
             lines.append(line)
             row = [InlineKeyboardButton(f"✅ Apply {i}", callback_data=f"l|do|{x['id']}")] if x["sets"] or x["append"] else []
             kb.append(row + [InlineKeyboardButton(f"🚫 Ignore {i}", callback_data=f"l|no|{x['id']}")])
         more = f"\n\n…and {len(recs) - len(lines)} more: decide these first, then send /sheet." if len(recs) > len(lines) else ""
-        text = f"<b>📋 SCADA sheet: {len(recs)} {word + ' ' if word else ''}recommended change(s)</b>\n\n" + "\n\n".join(lines) + more
+        text = f"<b>📋 SCADA sheet: {len(recs)} {word + ' ' if word else ''}recommended change(s)</b>\n\n" + "\n\n➖➖➖➖➖\n\n".join(lines) + more
     kb.append([InlineKeyboardButton("🔄 Compare again", callback_data="l|again")])
     return text + (f"\n\n{html.escape(note)}" if note else ""), InlineKeyboardMarkup(kb)
 
@@ -296,7 +298,7 @@ async def on_link(update, context):
         await q.answer("Comparing, this takes a moment")
         try:
             recs, notes, _ = await refresh()
-            await _edit(q, *_sheet_view(recs, note=" ".join(notes)))
+            await _edit(q, *_sheet_view(recs, note="\n\n".join(notes)))
         except Exception as e:
             await context.bot.send_message(chat, f"❌ The sheet could not be compared: {str(e)[:300]}")
     elif act in ("do", "no"):

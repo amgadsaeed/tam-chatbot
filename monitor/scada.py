@@ -153,6 +153,18 @@ def _setup_sets(f, r, placing):
     return [(c, v) for c, v in sets if c in r["cols"]]
 
 
+_STEP = re.compile(r"; | — |(?<=\)): |, (?=set Status|add /|add it)|(?<=\w\w)\. (?=[A-Z])|(?<=\w\w\))\. (?=[A-Z])|, (?=(?:"
+                   + "|".join(NAMES.values()) + r") )")
+
+
+def steps(text):
+    """A recommendation's text cut into lines: [what it is about, step, step, ...]. Nothing is left out, only the
+    punctuation between the parts."""
+    if text.startswith("Please check this email"):        # an email's subject is never cut
+        return text.split(": ", 1)
+    return [x[:1].upper() + x[1:] if i else x for i, x in enumerate(p.strip() for p in _STEP.split(text)) if x]
+
+
 def _words(sets, r):
     show = lambda v: re.sub(r"\s+", " ", v).strip() or "empty"  # noqa: E731
     return "; ".join(f"{NAMES[c]}: {show(r['raw'].get(c, ''))} → {v}" for c, v in sets)

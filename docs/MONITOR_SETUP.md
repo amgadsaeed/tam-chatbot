@@ -83,10 +83,12 @@ For every well named in any section of the report (all except *All wells*), most
 runs from yesterday 00:00 to now, so it shows 24 to 48 hours. Six tabs work side by side. If wells fail, the bot tries them
 again with three tabs, then one at a time. Well requests to the bot wait until the charts are done.
 A chart is only attached when the name in the chart's header is the right well and the period is the 1 D view. Charts that
-could not be taken are listed at the end of the report with the reason; the report is sent anyway. If 3 or more fail, a
+could not be taken are listed at the end of the report with the reason; the report is sent anyway. The bot waits up to a minute for
+the trends: the readings the export has for the well (Hz, amps, PIP, Pd, motor temperature) must be on the picture. If one is
+missing it tries that well again; if it is still missing the picture is sent and the report says which trend is not on it. If 3 or more fail, a
 picture of the ProductionLink page (`charts_error.png`) comes with the report. `/monitor` shows how long the last run took, step by step.
 Limits (environment variables in the workflow): `MONITOR_CHART_TABS` (6; use 3 or 1 if many charts fail),
-`MONITOR_CHART_MAX_WELLS` (60), `MONITOR_CHART_MAX_MIN` (8). At the time limit the report goes out with the charts that are ready.
+`MONITOR_CHART_MAX_WELLS` (60), `MONITOR_CHART_MAX_MIN` (20). At the time limit the report goes out with the charts that are ready.
 
 ## How the report is laid out
 

@@ -10,6 +10,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from . import scada
 from .analyze import key_of
 
 _SDS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shiftsds")
@@ -602,10 +603,15 @@ def new_count(r):
 
 
 def _failed_charts(r):
-    by = {}
-    for w, why in (r.get("charts_failed") or {}).items():
-        by.setdefault(why, []).append(w)
-    return "Charts not captured: " + "; ".join(f"{', '.join(ws)} ({why})" for why, ws in by.items()) if by else ""
+    out = []
+    for head, taken in (("Charts not captured: ", False), ("Charts not complete: ", True)):
+        by = {}
+        for w, why in (r.get("charts_failed") or {}).items():
+            if (w in (r.get("charts") or {})) == taken:
+                by.setdefault(why, []).append(w)
+        if by:
+            out.append(head + "; ".join(f"{', '.join(ws)} ({why})" for why, ws in by.items()))
+    return ". ".join(out)
 
 
 def _header(r):
@@ -706,6 +712,12 @@ def chart_id(well):
     return f"chart-{well.encode().hex()}@esp-monitor"
 
 
+def sheet_change(text):
+    """One recommended change as HTML: what it is about in bold, then each step on its own line."""
+    head, *steps = [html.escape(x) for x in scada.steps(text)]
+    return f"<b>{head}</b>" + "".join(f"<br>• {s}" for s in steps)
+
+
 def to_html(r):
     """Email body: one small table per section (Well | Detail | NEW), as wide as its text, then all wells.
     The font is on every cell because Outlook does not pass the page font on to tables."""
@@ -780,13 +792,17 @@ def to_html(r):
     if recs or notes or checks:                   # last on purpose: it is about the sheet, not about the wells
         parts.append(h2("📋 SCADA sheet"))
         if checks:
-            parts.append(f"<p style='{font}margin:4px 0 2px'><b>Checks done this run</b></p>")
-            parts += [f"<div style='{font}margin:2px 0'>✅ {e(c)}</div>" for c in checks]
+            parts.append(f"<p style='{font}margin:4px 0 8px'><b>Checks done this run</b></p>")
+            for c in checks:                      # what was checked, then each detail on its own line
+                head, *more = c.split(" — ")
+                parts.append(f"<p style='{font}margin:0 0 12px'>✅ <b>{e(head)}</b>" + "".join(
+                    f"<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{e(m)}" for m in more) + "</p>")
         if recs or checks:                        # neither: the check failed, and "0 changes" would read as all good
-            parts.append(f"<p style='{font}margin:14px 0 2px'><b>Recommended changes ({len(recs)})</b></p>")
+            parts.append(f"<p style='{font}margin:20px 0 8px'><b>Recommended changes ({len(recs)})</b></p>")
         if recs:
             parts.append(table(("Change", "Why", ""), [
-                (td(e(x["text"])), td(e(x["why"]) + (f"<br><b>{e(x['state'])}</b>" if x["state"] else "")),
+                (td(sheet_change(x["text"]), "padding:8px 10px;"),
+                 td(e(x["why"]) + (f"<br><br><b>{e(x['state'])}</b>" if x["state"] else ""), "padding:8px 10px;"),
                  td("NEW" if x.get("new") else "", "color:#b42318;font-weight:600;")) for x in recs]))
             parts.append(f"<p style='{font}'>Nothing is changed by itself. Send /sheet to the Telegram bot to apply or ignore each one.</p>")
         elif checks:

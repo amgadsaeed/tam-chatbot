@@ -209,7 +209,8 @@ async def run_once(bot, reason="scheduled"):
             if want:
                 await notify(f"📷 Taking 1-day charts of {len(want)} well(s)...")
                 try:
-                    charts, r["charts_failed"] = await capture_charts(B, want, work, notify)
+                    charts, r["charts_failed"] = await capture_charts(
+                        B, want, work, notify, values={w["well"]: w.get("values", "") for w in r["wells"]})
                 except Exception as e:               # the report matters more than its pictures
                     r["charts_failed"] = {w: str(e)[:120] for w in want}
                 r["charts"], r["chart_px"] = {w: os.path.basename(p) for w, p in charts.items()}, sizes(charts)
