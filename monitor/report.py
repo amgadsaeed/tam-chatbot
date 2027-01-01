@@ -616,7 +616,7 @@ def _failed_charts(r):
 
 def _header(r):
     w = r.get("window") or ("", "")
-    return f"Khalda ESP monitor — {nice(r['generated'])}", f"Data {nice(w[0])} → {nice(w[1])}"
+    return f"{r.get('company') or 'Khalda'} ESP monitor — {nice(r['generated'])}", f"Data {nice(w[0])} → {nice(w[1])}"
 
 
 def _quote(lines, expandable=False, limit=3000):
@@ -805,15 +805,29 @@ def _sheet_html(r, td, table, font):
     return parts + [f"<p style='{font}color:#6b7785'>{e(x)}</p>" for x in notes]
 
 
+FONT = "font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2933;"
+
+
+def page(parts):
+    """A whole email out of its parts."""
+    return (f"<html><head><meta charset='utf-8'></head><body style='{FONT}'>" + "".join(parts)
+            + f"<p style='{FONT}color:#6b7785'>Sent automatically by the ESP monitor bot. "
+              "Use /monitor in Telegram to pause, run now or change settings.</p></body></html>")
+
+
 def to_html(r):
-    """Email body: one small table per section (Well | Detail | NEW), as wide as its text, then all wells.
+    return page(body(r))
+
+
+def body(r):
+    """The report of one company, as a list of parts: one small table per section (Well | Detail | NEW), as wide as its text, then all wells.
     The font is on every cell because Outlook does not pass the page font on to tables."""
     e = html.escape
     title, win = _header(r)
     secs = sections(r)
     flagged = len({x["well"] for _, rows in secs for x in rows})
     ref = _dt(r.get("generated"))
-    font = "font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2933;"
+    font = FONT
     cell = font + "border:1px solid #d9dee3;padding:4px 8px;text-align:left;vertical-align:top;"
 
     def td(text, style=""):
@@ -838,8 +852,7 @@ def to_html(r):
                 for i, x in enumerate(lines) if i not in hide[:-1]] if hide else lines
 
     h2 = lambda text: f"<h2 style='{font}font-size:16px;margin:18px 0 4px'>{e(text)}</h2>"  # noqa: E731
-    parts = [f"<html><head><meta charset='utf-8'></head><body style='{font}'>",
-             f"<h1 style='{font}font-size:20px'>🛢 {e(title)}</h1><p style='{font}'>{e(win)}<br>"
+    parts = [f"<h1 style='{font}font-size:20px'>🛢 {e(title)}</h1><p style='{font}'>{e(win)}<br>"
              f"{new_count(r)} well(s) with something new · {flagged} well(s) flagged · {len(r['wells'])} wells in total"
              + (f"<br><b>{e(glance(r, secs))}</b>" if secs else "") + "</p>"]
     parts += [f"<p style='{font}'><b>⚠️ {e(x)}</b></p>" for x in r.get("warnings") or []]
@@ -848,16 +861,16 @@ def to_html(r):
     shown = set()
     for sec, rows in secs:
         emoji, name = SECTIONS[sec][:2]
-        body, charts = [], []
+        lines, charts = [], []
         for x in rows:
             text = [status(x["status"])] if sec != "missing" else []
             text += [e(d) for d in [x["summary"], *story(x["lines"])] if d]
             if x["last"]:
                 text.append(f"<span style='color:#6b7785'>Latest: {e(x['last'])}</span>")
-            body.append((td(f"<b>{e(x['well'])}</b>" + (" 📷" if x["chart"] else ""), "white-space:nowrap;"),
-                         td("<br>".join(t for t in text if t)),
-                         td("NEW" if x["new"] else "", "color:#b42318;font-weight:600;")))
-        parts.append(h2(f"{emoji} {name} ({len(rows)})") + table(("Well", "Detail", ""), body))
+            lines.append((td(f"<b>{e(x['well'])}</b>" + (" 📷" if x["chart"] else ""), "white-space:nowrap;"),
+                          td("<br>".join(t for t in text if t)),
+                          td("NEW" if x["new"] else "", "color:#b42318;font-weight:600;")))
+        parts.append(h2(f"{emoji} {name} ({len(rows)})") + table(("Well", "Detail", ""), lines))
         for x in rows:                            # each chart once, under the first table that names the well
             if x["chart"] and x["well"] not in shown:
                 shown.add(x["well"])
@@ -877,9 +890,7 @@ def to_html(r):
     if r.get("sheet") or r.get("sheet_notes") or r.get("sheet_checks"):      # last on purpose: it is not about the wells
         parts.append(h2("📋 SCADA sheet"))
         parts += _sheet_html(r, td, table, font)
-    parts.append(f"<p style='{font}color:#6b7785'>Sent automatically by the ESP monitor bot. "
-                 "Use /monitor in Telegram to pause, run now or change settings.</p></body></html>")
-    return "".join(parts)
+    return parts
 
 
 STATUS_INK = {"stopped": "C62828", "running": "2E7D32", "restarting": "8A6D00", "nodata": "37474F", "missing": "37474F",

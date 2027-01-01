@@ -1,8 +1,9 @@
-"""The second email: one table per company for the wells of every company except Khalda.
+"""The second email: the full report (as for Khalda) of every other company, one under the other.
 
-Runs after the Khalda report has gone out. Each company is exported from ProductionLink on a fresh page, so that a
-well request from Telegram can use the browser in between. A company that fails is named in the email; nothing here
-can delay or break the Khalda report.
+Runs after the Khalda report has gone out. Several companies are exported at the same time, each in its own browser tab
+(most of the time goes into waiting for ProductionLink to build the files). When a well request from Telegram waits for the
+browser, no new company is started until it had its turn. What fails is tried once more alone, in a new browser; then it is
+named in the email. Then the charts of all companies are taken together. Nothing here can delay or break the Khalda report.
 """
 import asyncio
 import html
@@ -10,56 +11,38 @@ import os
 import shutil
 import time
 import zipfile
-
-import pandas as pd
+from itertools import chain, zip_longest
 
 from . import analyze as A
-from . import export_flow, mailer, report, state
+from . import export_flow, mailer, report, screenshots, state
 
 MAX_MINUTES = int(os.environ.get("MONITOR_OTHERS_MAX_MIN", "60"))     # for all companies together
-COMPANY_MINUTES = 15                                                  # for one company
-FILE_WAIT = 8 * 60                                                    # for ProductionLink to build one file
+TABS = max(1, int(os.environ.get("MONITOR_OTHERS_TABS") or 5))        # companies exported at the same time
+COMPANY_MINUTES = 20                                                  # for one company
+FILE_WAIT = 15 * 60                                                   # for ProductionLink to build one file (it may queue them)
+FIRST_LOOK = 20                                                       # seconds before the first look whether the file is ready
 MARGIN = 10                                                           # stay clear of the next Khalda run
 BOT_LIFE = 325                                                        # GitHub stops the bot after this many minutes
 BORN = time.monotonic()                                               # when this bot started
 MIN_LEFT = 5                                                          # do not start a company with less time than this
-STALE = pd.Timedelta(hours=2)
-PART = pd.Timedelta(minutes=30)
-
-# column title, unit, readings to take it from (first one that has values), decimals
-COLUMNS = [("Hz", "Hz", ("Hz",), 1), ("Amps", "A", ("Motor Amps", "Output Amps"), 1), ("PIP", "psi", ("PIP",), 0),
-           ("Pd", "psi", ("Pd",), 0), ("Motor temp", "°F", ("Motor Temp",), 0), ("Vibration", "G", ("Vib X", "Vib Y"), 2)]
+CHART_MINUTES = 12                                                    # kept free for the charts after the exports
+UNITS = {"PIP": "psi", "Pd": "psi", "Motor Temp": "f", "Intake Temp": "f"}      # what the limits are made for
 
 
-# ----------------------------------------------------------------------------------- the numbers
-def reading(s, now, window_h):
-    """(latest value, change since the start of the period). None = not known.
-    Start = the middle value of the first 30 minutes, so that one odd reading does not decide the change."""
-    s = s[s.index <= now + pd.Timedelta(minutes=30)]
-    if not len(s) or now - s.index[-1] > STALE:
-        return None, None
-    last = float(s.iloc[-1])
-    s = s[s.index >= now - pd.Timedelta(hours=window_h) - PART]
-    first = s.index[0]
-    if first - (now - pd.Timedelta(hours=window_h)) > STALE or s.index[-1] - first < 2 * PART:
-        return last, None                            # the readings do not cover the period
-    return last, last - float(s[s.index <= first + PART].median())
-
-
+# ----------------------------------------------------------------------------------- one company
 def _unit(col):
-    return col.rsplit("[", 1)[1].rstrip("] ").strip() if col and "[" in col else ""
-
-
-def _plain(unit):
     """ProductionLink writes °F as degF."""
-    return unit.lower().replace("deg", "").replace("°", "").strip()
+    u = col.rsplit("[", 1)[1].rstrip("] ") if col and "[" in col else ""
+    return u.lower().replace("deg", "").replace("°", "").strip()
 
 
-def _files(path):
-    """The well files of an export. A company with one well may come as a plain Excel file (which is a zip inside)."""
-    if path.lower().endswith((".xlsx", ".xls", ".csv")):
-        return [path]
-    return A._files(path)
+def _as_zip(path):
+    """A company with one well may come as a plain Excel file; the analysis wants a zip."""
+    if not path.lower().endswith((".xlsx", ".xls", ".csv")):
+        return path
+    with zipfile.ZipFile(path + ".zip", "w") as z:
+        z.write(path, os.path.basename(path))
+    return path + ".zip"
 
 
 def _forget(path):
@@ -75,112 +58,113 @@ def _forget(path):
             folder = os.path.dirname(folder)
 
 
-def summarise(path, expected, limits, now, window_h):
-    """[{"well", "now": status, "cells": [(value, change, note)]}], stopped wells first."""
-    now, limits = pd.Timestamp(now), {**A.DEFAULT_LIMITS, **(limits or {})}
-    rows, seen = [], set()
+def _other_units(path):
+    """Readings that are not in the units the limits are made for, as a warning text."""
+    odd = {}
+    for f in A._files(path):
+        try:
+            df, _ = A.sds_common.read_table(f)
+        except Exception:
+            continue
+        for tag, unit in UNITS.items() if df is not None else ():
+            u = _unit(A._col(df, A.LIVE_TAGS[tag]))
+            if u and u != unit:
+                odd.setdefault(u, set()).add(tag)
+    return [f"{', '.join(sorted(tags))} came in '{u}': the alarm limits do not fit these values" for u, tags in odd.items()]
+
+
+def analyse(name, path, expected, keys, limits, now):
+    """The same analysis as Khalda's, with the company's name in the title. `keys`: what its last report had."""
+    path, broken = _as_zip(path), {}
     try:
-        for f in _files(path):
-            well = A.sds_common.well_name(f)
-            seen.add(A._norm(well))
-            row = {"well": well, "now": {"code": "nodata"}, "cells": []}
-            rows.append(row)
-            try:
-                df, ts = A.sds_common.read_table(f)
-                if df is None or not len(df):
-                    continue
-                for _, unit, tags, _ in COLUMNS:
-                    cell = (None, None, "")
-                    for tag in tags:
-                        col = A._col(df, A.LIVE_TAGS[tag])
-                        s = A._series(df, ts, col)
-                        if len(s):
-                            u = _unit(col)
-                            note = u if u and _plain(u) != _plain(unit) else ""
-                            v = reading(s, now, window_h)
-                            if cell[0] is None:
-                                cell = (*v, " ".join(x for x in (note, "output" if tag == "Output Amps" else "") if x))
-                    row["cells"].append(cell)
-                row["now"] = A._analyze_well(well, df, ts, now, limits)["line"]["now"]
-            except Exception as e:                   # one bad file must not cost the whole company
-                row["now"], row["error"] = {"code": "unknown"}, str(e)[:120] or e.__class__.__name__
+        r = A.analyze(path, expected, {"keys": keys or []}, limits, now, broken)
+        r["company"], r["warnings"] = name, _other_units(path)
     finally:
         _forget(path)
-    for w in dict.fromkeys(expected or []):
-        if A._norm(w) not in seen:
-            rows.append({"well": A.re.sub(r"^(ESP|HPUMP|HPS)_", "", w, flags=A.re.I), "now": {"code": "missing"}, "cells": []})
-    return sorted(rows, key=lambda r: (report.CODE_ORDER.get(r["now"].get("code"), 9), r["well"].upper()))
+    if broken:
+        r["warnings"].append("Could not be analysed: " + ", ".join(f"{w} ({why})" for w, why in broken.items()))
+    return r
 
 
 # ----------------------------------------------------------------------------------- the email
-def _count(rows):
-    n = {}
-    for r in rows:
-        n[r["now"].get("code")] = n.get(r["now"].get("code"), 0) + 1
-    names = (("running", "running"), ("stopped", "stopped"), ("restarting", "just restarted"), ("nodata", "no data"),
-             ("missing", "not in the export"), ("unknown", "unknown"))
-    return ", ".join(f"{n[c]} {t}" for c, t in names if n.get(c))
-
-
-def _num(v, digits, sign=False):
-    v = round(v, digits) + 0.0                       # + 0.0: no "-0"
-    return f"{v:+,.{digits}f}" if sign and v else f"{v:,.{digits}f}"
-
-
 def _many(n, one, more):
     return f"{n} {one if n == 1 else more}"
 
 
 def subject(done, failed, when):
-    wells = [w for _, rows in done for w in rows]
-    stopped = sum(w["now"].get("code") == "stopped" for w in wells)
-    return (f"Other companies ESP summary {when:%d %b %H:%M} — {_many(len(wells), 'well', 'wells')}"
-            + (f", {stopped} stopped" if stopped else "")
+    stopped, new = sum(len(r["stopped"]) for _, r in done), sum(report.new_count(r) for _, r in done)
+    return (f"Other companies ESP monitor {when:%d %b %H:%M} — " + (f"{stopped} stopped, " if stopped else "")
+            + (f"{new} with something new" if new else "nothing new")
             + (f", {_many(len(failed), 'company', 'companies')} missing" if failed else ""))
 
 
-def to_html(done, failed, when, window_h):
-    """done: [(company name, rows)]; failed: [(company name, why)]."""
-    e = html.escape
-    font = "font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1f2933;"
+def to_html(done, failed, when):
+    """done: [(company name, its report)]; failed: [(company name, why)]. First a list of the companies, then the whole
+    report of each one, the same as Khalda's."""
+    e, font = html.escape, report.FONT
     cell = font + "border:1px solid #d9dee3;padding:4px 8px;text-align:left;vertical-align:top;"
-    num = cell.replace("text-align:left", "text-align:right") + "white-space:nowrap;"
-    grey = "color:#6b7785"
-    n = sum(len(rows) for _, rows in done)
-    out = [f"<html><head><meta charset='utf-8'></head><body style='{font}'>",
-           f"<h1 style='{font}font-size:20px'>Other companies — ESP summary {when:%d %b %Y %H:%M}</h1>",
-           f"<p style='{font}'>{_many(n, 'well', 'wells')} in {_many(len(done), 'company', 'companies')}. "
-           f"Khalda is in its own email.<br>In each box: the latest value, and under it how much it moved over the last "
-           f"{window_h} hours. A dash (—) means there is no recent reading.</p>"]
+    row = lambda cells, tag="td", more="": "<tr>" + "".join(f"<{tag} style='{cell}{more}'>{c}</{tag}>" for c in cells) + "</tr>"  # noqa: E731
+    n = sum(len(r["wells"]) for _, r in done)
+    out = [f"<h1 style='{font}font-size:22px'>🏢 Other companies ESP monitor — {when:%d %b %H:%M}</h1>",
+           f"<p style='{font}'>{_many(n, 'well', 'wells')} in {_many(len(done), 'company', 'companies')}. Khalda is in its own email.</p>"]
     if failed:
         out.append(f"<p style='{font}'><b>⚠️ Not in this email:</b><br>"
                    + "<br>".join(f"<b>{e(c)}</b>: {e(why)}" for c, why in failed) + "</p>")
-    for company, rows in done:
-        out.append(f"<h2 style='{font}font-size:16px;margin:22px 0 2px'>{e(company)}</h2>"
-                   f"<p style='{font}margin:0 0 6px'>{_many(len(rows), 'well', 'wells')}: {_count(rows)}</p>")
-        head = ["Well", "Status"] + [t if t == u else f"{t} ({u})" for t, u, _, _ in COLUMNS]
-        out.append("<table cellspacing='0' cellpadding='0' style='border-collapse:collapse'><tr>" + "".join(
-            f"<th bgcolor='#f3f5f7' style='{cell}background:#f3f5f7'>{h}</th>" for h in head) + "</tr>")
-        for r in rows:
-            text = report._status_text(r["now"], lambda x: report._short(x, when), when)
-            if r.get("error"):
-                text = f"Could not be read fully ({r['error']})"
-            ink = report.STATUS_INK.get(r["now"].get("code"), "6B4E00")
-            tds = [f"<td style='{cell}white-space:nowrap;'><b>{e(r['well'])}</b></td>",
-                   f"<td style='{cell}'><b style='color:#{ink}'>{e(text)}</b></td>"]
-            cells = r["cells"] + [(None, None, "")] * (len(COLUMNS) - len(r["cells"]))
-            for (v, d, note), (_, _, _, digits) in zip(cells, COLUMNS):
-                if v is None:
-                    tds.append(f"<td style='{num}{grey}'>—</td>")
-                    continue
-                move = "" if d is None else "no change" if round(d, digits) == 0 else _num(d, digits, True)
-                tds.append(f"<td style='{num}'><b>{_num(v, digits)}</b>" + (f" {e(note)}" if note else "")
-                           + (f"<br><span style='{grey}'>{move}</span>" if move else "") + "</td>")
-            out.append("<tr>" + "".join(tds) + "</tr>")
-        out.append("</table>")
-    out.append(f"<p style='{font}{grey}'>Sent automatically by the ESP monitor bot. To stop this email: /monitor in "
-               "Telegram, then Other companies.</p></body></html>")
-    return "".join(out)
+    if done:
+        out.append("<table cellspacing='0' cellpadding='0' style='border-collapse:collapse'>"
+                   + row(("Company", "Wells", "At a glance", "New"), "th", "background:#f3f5f7;")
+                   + "".join(row((f"<b>{e(name)}</b>", len(r["wells"]), e(report.glance(r)) or "✅ No issues found",
+                                  report.new_count(r) or "")) for name, r in done) + "</table>")
+    for _, r in done:
+        out.append("<hr style='margin:34px 0 18px;border:0;border-top:3px solid #1f2933'>")
+        out += report.body(r)
+    return report.page(out)
+
+
+async def _charts(B, notify, done, work, left):
+    """Take the charts of all companies together and share them out to their reports. ({id: picture}, error picture)"""
+    wells = [report.chart_wells(r) for _, r in done]                # one of each company in turn: a limit hits all alike
+    want = list(dict.fromkeys(w for w in chain.from_iterable(zip_longest(*wells)) if w))
+    if not want:
+        return {}, None
+    silent = {x["well"] for _, r in done for x in r["comms_lost"] if not x["last_seen"]} | {w for _, r in done for w in r["missing_wells"]}
+    want.sort(key=lambda w: w in silent)                             # an empty chart must not take the place of a useful one
+    out, charts = os.path.join(work, "other_charts"), {}
+    os.makedirs(out, exist_ok=True)
+    while B.BROWSER_LOCK.locked() and left() > 2:                    # a well request goes first, but it costs chart time
+        await asyncio.sleep(1)
+    minutes = left() - 1
+    if minutes < 1:
+        bad = {w: "no time left in this run" for w in want}
+    else:
+        await notify(f"📷 Taking 1-day charts of {len(want)} well(s) of the other companies...")
+        try:
+            values = {w["well"]: w.get("values", "") for _, r in done for w in r["wells"]}
+            charts, bad = await screenshots.capture_charts(B, want, out, notify, max_minutes=min(screenshots.MAX_MINUTES, minutes), values=values)
+        except Exception as e:                                       # the report matters more than its pictures
+            bad = {w: str(e)[:120] or e.__class__.__name__ for w in want}
+        await notify(f"📷 {len(charts)} of {len(want)} charts ready")
+    px = screenshots.sizes(charts)
+    for (_, r), mine in zip(done, wells):
+        r["charts"] = {w: os.path.basename(charts[w]) for w in mine if w in charts}
+        r["chart_px"] = {w: px[w] for w in mine if w in px}
+        r["charts_failed"] = {w: bad[w] for w in mine if w in bad}
+    pic = os.path.join(out, "charts_error.png")
+    gone = {w for _, r in done for w in r["missing_wells"]}          # a missing well may simply have no chart
+    shot = pic if minutes >= 1 and sum(w not in charts and w not in gone for w in want) >= 3 and os.path.exists(pic) else None
+    return {report.chart_id(w): p for w, p in charts.items()}, shot
+
+
+def _excel_files(done, work, when):
+    """One Excel file per company, the same as Khalda's."""
+    out = []
+    for name, r in done:
+        path = os.path.join(work, f"{export_flow.norm(name)[:60]}_ESP_report_{when:%Y%m%d_%H%M}.xlsx")
+        try:
+            out.append(report.to_xlsx(r, path))
+        except Exception as e:                                       # the email is worth more than one attachment
+            r["warnings"].append(f"The Excel file could not be made: {str(e)[:120] or e.__class__.__name__}")
+    return out
 
 
 # ----------------------------------------------------------------------------------- the run
@@ -188,76 +172,155 @@ class LoginProblem(Exception):
     """ProductionLink wants a login that did not work: trying again per company could lock the account."""
 
 
+async def _quiet(text):
+    """The steps of five companies mixed together say nothing: only the result of each one is told."""
+
+
+def _someone_waits(lock):
+    """Is a well request from Telegram waiting for the browser?"""
+    return any(not w.done() for w in getattr(lock, "_waiters", None) or ())
+
+
+def _check_file(rows, wells):
+    """The file must hold the wells that were ticked, so that one company's wells never go under another's name."""
+    there = sum(r["now"].get("code") != "missing" for r in rows)
+    ticked = len(set(map(A._norm, wells))) - (len(rows) - there)
+    if there and wells and ticked * 2 < there:
+        raise export_flow.ExportError("the file holds the wells of another company")
+
+
 async def _collect(B, notify, login_ui, kind, st, work, now_fn, khalda_wells, left):
     """(done, {company: why it failed}, error pictures, login problem). `left()` = minutes that may still be used."""
-    pics = []
+    pics, done, failed, login, again, suspects = [], {}, {}, [], [], set()
+    lists = {frozenset(map(A._norm, khalda_wells)): "Khalda"}
+    door, reading = asyncio.Lock(), asyncio.Lock()       # one login at a time, and one file read at a time
+    companies = queue = None
+    alone = False                                        # the second try: one tab only
+    count = iter(range(10 ** 6))
 
-    async def on_page(name, job, minutes):
-        """Run one job on a fresh browser page. Waiting for a well request counts as well."""
-        pic = os.path.join(work, f"{name}.png")
-        at = {"login": False}
-
-        async def go():
-            async with B.browser_page(pic) as page:
-                at["login"] = True
-                await export_flow._open_site(B, page, notify, login_ui)
-                at["login"] = False
-                return await job(page)
+    async def timed(job, minutes, signing_in=False):
         try:
-            return await asyncio.wait_for(go(), minutes * 60)
+            return await asyncio.wait_for(job, minutes * 60)
         except Exception as e:
-            if os.path.exists(pic):
-                pics.append(pic)
             if kind(e) != "other":
                 raise LoginProblem(kind(e), str(e)) from e
             if isinstance(e, asyncio.TimeoutError) and not str(e):
-                if at["login"]:                      # cut off during the login: another company would only ask again
+                if signing_in:                           # another company would only ask again
                     raise LoginProblem("waiting", "the ProductionLink login did not finish in time") from e
                 raise export_flow.ExportError(f"it took longer than {minutes:.0f} minutes") from e
             raise
 
-    companies = await on_page("other_companies", lambda page: export_flow.list_companies(B, page, notify, login_ui),
-                              min(COMPANY_MINUTES, max(left(), 1)))
-    companies = [c for c in companies if c["wells"] != 0]
-    tried = st.get("others_done") or {}
-    companies.sort(key=lambda c: (tried.get(c["pfmid"], ""), c["name"]))
-    if companies:
-        await notify("🏢 Other companies: " + ", ".join(c["name"] for c in companies))
-    done, failed, lists = [], {}, {frozenset(map(A._norm, khalda_wells)): "Khalda"}
-    queue = [(c, 1) for c in companies]
-    while queue:
-        c, attempt = queue.pop(0)
-        if left() < MIN_LEFT:
-            failed.setdefault(c["name"], "no time left in this run; it goes first next time")
-            continue
-        out = os.path.join(work, f"other_{len(done)}_{len(queue)}_{attempt}")
+    async def open_site(page, say):
+        async with door:
+            if login:
+                raise login[0]
+            await timed(export_flow._open_site(B, page, say, login_ui), min(COMPANY_MINUTES, max(left(), 1)), True)
 
-        async def job(page):
-            return await export_flow.export_company_zip(B, page, notify, login_ui, st["window_h"], out, now_fn,
-                                                        company=c, max_wait=FILE_WAIT)
+    async def take(c, first, page):
+        """One company, on its own tab. Never raises: the result goes into `done` or `failed`."""
+        name, n, t0 = c["name"], next(count), time.monotonic()
+        out = os.path.join(work, f"other_{n}")
         try:
             with state.change() as s:
                 s["others_done"] = {**(s.get("others_done") or {}), c["pfmid"]: now_fn().isoformat(timespec="seconds")}
-            path, wells, _, _ = await on_page(f"error_{len(pics)}", job, min(COMPANY_MINUTES, left()))
+            page = page or await first.context.new_page()
+            await open_site(page, _quiet)
+            path, wells, _, _ = await timed(export_flow.export_company_zip(
+                B, page, _quiet, login_ui, st["window_h"], out, now_fn, company=c, max_wait=FILE_WAIT, first_look=FIRST_LOOK),
+                min(COMPANY_MINUTES, max(left(), 1)))
+            for w in wells:                              # the charts are searched by the exact name
+                getattr(B, "remember_prefix", bool)(w)
             key = frozenset(map(A._norm, wells))
-            if key and key in lists:
-                raise export_flow.ExportError(f"the page still showed the wells of {lists[key]}")
-            rows = await asyncio.to_thread(summarise, path, wells, st["limits"], now_fn(), st["window_h"])
-            lists[key] = c["name"]
-            done.append((c["name"], rows))
-            failed.pop(c["name"], None)
-        except LoginProblem as e:
-            for x, _ in [(c, 1), *queue]:
-                failed[x["name"]] = "ProductionLink asked for a login that did not go through"
-            return done, failed, pics, e
+            other = lists.get(key, name) if key else name
+            if other != name:
+                if other != "Khalda" and not alone:      # which of the two tabs was wrong? Both are done again, alone
+                    suspects.add(other)
+                raise export_flow.ExportError(f"the page still showed the wells of {other}")
+            lists[key] = name
+            async with reading:
+                r = await asyncio.to_thread(analyse, name, path, wells, (st.get("others_keys") or {}).get(c["pfmid"]),
+                                            st["limits"], now_fn())
+            _check_file(r["wells"], wells)
+            done[name] = {**r, "pfmid": c["pfmid"]}
+            failed.pop(name, None)
+            await notify(f"✅ {name}: {len(r['wells'])} wells, {(time.monotonic() - t0) / 60:.1f} min")
         except Exception as e:
-            failed[c["name"]] = str(e)[:300] or e.__class__.__name__
-            await notify(f"⚠️ {c['name']}: {failed[c['name']]}")
-            if attempt == 1:
-                queue.append((c, 2))                 # once more, after the others
+            if isinstance(e, LoginProblem):
+                login.append(e)
+                failed[name] = "ProductionLink asked for a login that did not go through"
+            else:
+                failed[name] = str(e)[:300] or e.__class__.__name__
+                again.append(c)
+                await notify(f"⚠️ {name}: {failed[name]}")
+            try:
+                pic = os.path.join(work, f"error_{n}.png")
+                await page.screenshot(path=pic, timeout=10000)
+                pics.append(pic)
+            except Exception:
+                pass
         finally:
             shutil.rmtree(out, ignore_errors=True)
-    return done, failed, pics, None
+            if page is not None and page is not first:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+
+    async def session(pic):
+        """One browser with its tabs, until the queue is empty or a well request needs the browser."""
+        nonlocal companies, queue
+        async with B.browser_page(pic) as first:
+            await open_site(first, notify)
+            if companies is None:
+                found = await timed(export_flow.list_companies(B, first, notify, login_ui), min(COMPANY_MINUTES, max(left(), 1)))
+                tried = st.get("others_done") or {}
+                companies = sorted((c for c in found if c["wells"] != 0), key=lambda c: (tried.get(c["pfmid"], ""), c["name"]))
+                queue = list(companies)
+                if companies:
+                    await notify(f"🏢 Other companies, up to {TABS} at the same time: " + ", ".join(c["name"] for c in companies))
+
+            async def tab(page):
+                while queue and not login and left() >= MIN_LEFT:
+                    await take(queue.pop(0), first, page)
+                    page = None                          # a new tab for each company: nothing is left over from the last one
+                    if _someone_waits(B.BROWSER_LOCK):
+                        return
+            await asyncio.gather(*(tab(None if i else first) for i in range(1 if alone else min(TABS, len(queue)))))
+
+    while companies is None or ((queue or again) and not login and left() >= MIN_LEFT):
+        if companies is not None and not queue:
+            if alone:
+                break
+            queue, again, alone = list(again), [], True
+        pic = os.path.join(work, f"other_companies_{next(count)}.png")
+        try:                                             # the limit also covers waiting for a well request to finish
+            await asyncio.wait_for(session(pic), (max(left(), 1) + 1) * 60)
+        except Exception as e:
+            if os.path.exists(pic):
+                pics.append(pic)
+            if companies is None:
+                if isinstance(e, asyncio.TimeoutError) and not str(e):
+                    raise export_flow.ExportError("the browser was busy until the time was up") from e
+                raise
+            if isinstance(e, LoginProblem):
+                login.append(e)
+            elif not isinstance(e, asyncio.TimeoutError):        # the browser itself failed
+                for c in queue:
+                    failed[c["name"]] = str(e)[:300] or e.__class__.__name__
+                again += queue
+                queue = []
+        for c in companies:
+            if c["name"] in suspects and done.pop(c["name"], None) is not None:
+                failed[c["name"]] = "two companies showed the same wells"
+                again.append(c)
+        for k in [k for k, name in lists.items() if name in suspects]:
+            del lists[k]
+        suspects.clear()
+    for c in companies:
+        if c["name"] not in done:
+            failed.setdefault(c["name"], "ProductionLink asked for a login that did not go through" if login else
+                              "no time left in this run; it goes first next time")
+    return list(done.items()), failed, pics, login[0] if login else None
 
 
 def _bot_minutes_left():
@@ -279,17 +342,24 @@ async def run(B, notify, login_ui, kind, work, now_fn, started, khalda_wells):
     room = min(room, MAX_MINUTES, _bot_minutes_left())
     if room < MIN_LEFT:
         return "Not sent — the bot is about to do its planned restart; it comes with the next report", None
+    left = lambda: room - (time.monotonic() - t0) / 60  # noqa: E731
+    spare = min(CHART_MINUTES, room * 0.3) if st["charts_on"] else 0
     try:
-        done, failed, pics, login = await _collect(B, notify, login_ui, kind, st, work, now_fn, khalda_wells,
-                                                   lambda: room - (time.monotonic() - t0) / 60)
+        done, failed, pics, login = await _collect(B, notify, login_ui, kind, st, work, now_fn, khalda_wells, lambda: left() - spare)
     except LoginProblem as e:
         return f"Failed — {str(e.args[1])[:200]}", e
     if not done and not failed:
         return "Not sent — ProductionLink showed no other company", None
     when, failed = now_fn(), list(failed.items())
-    done.sort(key=lambda x: x[0])
-    await asyncio.to_thread(mailer.send_email, subject(done, failed, when), to_html(done, failed, when, st["window_h"]),
-                            pics[:1] if failed else [])
+    done.sort(key=lambda x: x[0].upper())
+    pictures, shot = {}, None
+    if st["charts_on"] and not login:
+        pictures, shot = await _charts(B, notify, done, work, left)
+    files = await asyncio.to_thread(_excel_files, done, work, when)
+    await asyncio.to_thread(mailer.send_email, subject(done, failed, when), to_html(done, failed, when),
+                            files + (pics[:1] if failed else []) + ([shot] if shot else []), pictures)
+    with state.change() as s:                            # only what went out counts as told
+        s["others_keys"] = {**(s.get("others_keys") or {}), **{r["pfmid"]: r["keys"] for _, r in done}}
     await notify("📧 Other companies email sent")
-    return (f"{'OK' if done else 'Failed'} — {sum(len(r) for _, r in done)} wells, {len(done)} of {len(done) + len(failed)} "
-            f"companies, {(time.monotonic() - t0) / 60:.0f} min"), login
+    return (f"{'OK' if done else 'Failed'} — {sum(len(r['wells']) for _, r in done)} wells, {len(done)} of {len(done) + len(failed)} "
+            f"companies, {len(pictures)} charts, {(time.monotonic() - t0) / 60:.0f} min"), login

@@ -20,6 +20,7 @@ DEFAULTS = {
     "charts_on": True,         # attach a 1-day ProductionLink chart of the wells that need a look
     "others_on": True,         # second email: the wells of the other companies
     "others_done": {},         # company id -> time it was last tried (the longest waiting goes first)
+    "others_keys": {},         # company id -> items reported last time (for NEW markers)
     "others_result": "",       # how the second email went
     "limits": dict(DEFAULT_LIMITS),
     "last_run": None,          # ISO time (Cairo) of the last finished run

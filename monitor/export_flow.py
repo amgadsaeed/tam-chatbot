@@ -262,9 +262,10 @@ async def _open_status(B, page, notify):
     return sfr or fr
 
 
-async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_fn, company=KHALDA, max_wait=None):
+async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_fn, company=KHALDA, max_wait=None,
+                             first_look=FIRST_STATUS_WAIT):
     """Run the whole export. Returns (zip_path, expected_well_names, tag_count_text, warnings).
-    max_wait: seconds to wait for ProductionLink to build the file."""
+    max_wait: seconds to wait for ProductionLink to build the file; first_look: seconds before the first look at its list."""
     khalda = company["pfmid"] == COMPANY_PFMID
     max_wait = max_wait or STATUS_MAX_WAIT
     os.makedirs(out_dir, exist_ok=True)
@@ -374,14 +375,15 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
 
         zip_path = None
         waited = 3
-        while not direct.done() and waited < FIRST_STATUS_WAIT:
+        while not direct.done() and waited < first_look:
             await asyncio.sleep(5)
             waited += 5
-        if direct.done():
-            dl = await direct
-            zip_path = os.path.join(out_dir, dl.suggested_filename or "export.zip")
-            await dl.save_as(zip_path)
         while zip_path is None:
+            if direct.done():                         # the file came by itself, early or late
+                dl = await direct
+                zip_path = os.path.join(out_dir, dl.suggested_filename or "export.zip")
+                await dl.save_as(zip_path)
+                break
             sfr = await _open_status(B, page, notify)
             rows = await _read_status_rows(sfr)
             idx = pick_status_row(rows, file_prefix(company), clicked_at, known_names)
@@ -400,6 +402,8 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
                 await _close_status_dialog(sfr)
                 break
             await _close_status_dialog(sfr)
+            if direct.done():
+                continue
             if waited >= max_wait:
                 other = [r["name"] for r in rows if r["name"] not in (known_names or ()) and
                          not is_ours(r["name"], file_prefix(company))] if known_names is not None else []
@@ -407,7 +411,7 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
                                   + (f" New files with another name: {', '.join(other[:3])}" if other else ""))
             await notify(f"⏳ Not ready yet ({rows[0]['status'] if rows else 'no rows'}) — {waited // 60} min so far, "
                          f"waiting up to {max_wait // 60} min")
-            await asyncio.sleep(STATUS_POLL)
+            await asyncio.wait({direct}, timeout=STATUS_POLL)
             waited += STATUS_POLL + 5
     finally:
         try:

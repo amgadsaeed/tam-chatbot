@@ -846,9 +846,31 @@ def clean_well_name(well_name: str) -> str:
     return re.sub(r"^(?:ESP_|HPUMP_)", "", name, flags=re.I).strip()
 
 
+KNOWN_PREFIX = {}      # well name -> "ESP_" or "HPUMP_", as ProductionLink itself showed it
+
+
+def remember_prefix(full_name):
+    """Keep the real beginning of a well's name ('ESP_SHAHD SE-60'), so that it does not have to be guessed."""
+    m = re.match(r"\s*(ESP_|HPUMP_)", str(full_name or ""), re.I)
+    if m:
+        KNOWN_PREFIX[clean_well_name(full_name).upper()] = m.group(1).upper()
+
+
+def well_prefixes(well_name):
+    """The beginnings to search a well with. Some SHAHD and ZAHRAA wells are horizontal pumps, others are ESP wells:
+    when it is not known, and the name does not say HPS, both are tried in turn."""
+    first = get_well_prefix(well_name)
+    upper = well_name.upper()
+    if upper in KNOWN_PREFIX or "HPS" in upper or first == "ESP_":
+        return [first]
+    return [first, "ESP_"]
+
+
 def get_well_prefix(well_name: str) -> str:
     """Returns 'HPUMP_' if the name contains 'HPS', 'SHAHD', or 'ZAHRAA' (case-insensitive), otherwise 'ESP_'."""
     upper_name = well_name.upper()
+    if upper_name in KNOWN_PREFIX:
+        return KNOWN_PREFIX[upper_name]
     if "HPS" in upper_name or "SHAHD" in upper_name or "ZAHRAA" in upper_name:
         return "HPUMP_"
     return "ESP_"
@@ -1006,11 +1028,13 @@ async def open_well(well_name, page, notify, login_ui):
 
     cleaned_name = clean_well_name(well_name)
     upper_name = cleaned_name.upper()
-    prefix = get_well_prefix(cleaned_name)
-    expected_well = f"{prefix}{cleaned_name}"
+    names = [f"{p}{cleaned_name}" for p in well_prefixes(cleaned_name)]
+    expected_well = names[0]
 
     already_open = await get_current_well_name(page)
-    if already_open and already_open.strip().upper() == expected_well.strip().upper():
+    if already_open and already_open.strip().upper() in [n.strip().upper() for n in names]:
+        expected_well = next(n for n in names if n.strip().upper() == already_open.strip().upper())
+        remember_prefix(expected_well)
         await notify(f"✅ Well '{already_open}' is already confirmed open.")
         return expected_well, upper_name, "already_open"
 
@@ -1019,6 +1043,7 @@ async def open_well(well_name, page, notify, login_ui):
     clicked = None
 
     for attempt in range(1, MAX_SEARCH_ATTEMPTS + 1):
+        expected_well = names[(attempt - 1) % len(names)]
         try:
             await notify(f"🔍 Searching '{expected_well}' (attempt {attempt}/{MAX_SEARCH_ATTEMPTS})...")
             await close_search_box(page, frame)
@@ -1050,6 +1075,7 @@ async def open_well(well_name, page, notify, login_ui):
                 await asyncio.sleep(1.0)
 
             if current_well and current_well.strip().upper() == expected_well.strip().upper():
+                remember_prefix(expected_well)
                 await notify(f"✅ Confirmed well open via breadcrumb: '{current_well}' (attempt {attempt})")
                 await close_search_box(page, frame)
                 return expected_well, upper_name, clicked or "enter_confirmed"

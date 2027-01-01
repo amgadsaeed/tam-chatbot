@@ -404,7 +404,8 @@ def _shift_sds(zip_path):
             "pipvib": [r for r in s["rows4"] if r[0] not in seen], "info": d["info"]}
 
 
-def analyze(zip_path, expected_wells, prev, limits, now):
+def analyze(zip_path, expected_wells, prev, limits, now, broken=None):
+    """broken: a dict to collect {well: error} in, instead of stopping at a file that cannot be analysed."""
     limits = {**DEFAULT_LIMITS, **(limits or {})}
     files = _files(zip_path)
     by_well = {sds_common.well_name(f): f for f in files}
@@ -417,14 +418,22 @@ def analyze(zip_path, expected_wells, prev, limits, now):
          "shutdowns": [], "outages": [], "trends": [], "unjudged": [], "frequent_trips": {}, "power_suspect": []}
     lines = {}
     for well, f in sorted(by_well.items(), key=lambda kv: kv[0].upper()):
-        df, ts = sds_common.read_table(f)
-        if df is None or not len(df):
+        try:
+            df, ts = sds_common.read_table(f)
+            o = _analyze_well(well, df, ts, now, limits) if df is not None and len(df) else None
+        except Exception as e:
+            if broken is None:
+                raise
+            broken[well] = str(e)[:120] or e.__class__.__name__
+            lines[_norm(well)] = {"well": well, "status": "Could not be analysed", "values": "", "running": None,
+                                  "now": {"code": "unknown"}}
+            continue
+        if o is None:
             r["unreadable"].append(well)
             r["comms_lost"].append({"well": well, "last_seen": "", "hours": None})
             lines[_norm(well)] = {"well": well, "status": "File empty or unreadable", "values": "", "running": None,
                                   "now": {"code": "nodata"}}
             continue
-        o = _analyze_well(well, df, ts, now, limits)
         if o["stopped"]:
             r["stopped"].append(o["stopped"])
         if o["comms"]:
@@ -452,7 +461,13 @@ def analyze(zip_path, expected_wells, prev, limits, now):
     order = expected + [w for w in by_well if _norm(w) not in {_norm(x) for x in expected}]
     r["wells"] = [lines[_norm(w)] for w in order if _norm(w) in lines]
 
-    sds = _shift_sds(zip_path)
+    try:
+        sds = _shift_sds(zip_path)
+    except Exception as e:
+        if broken is None:
+            raise
+        broken["Shift SD tables"] = str(e)[:120] or e.__class__.__name__
+        sds = {"sd": [], "dt": [], "sensor": [], "pipvib": [], "info": {"t_min": "", "t_max": ""}}
     r.update({k: sds[k] for k in ("sd", "dt", "sensor", "pipvib")})
     # Last SD table: add the stops, restarts and restart attempts seen only on the gauges (vibration + PIP)
     extra = {}

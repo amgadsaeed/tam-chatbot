@@ -94,11 +94,17 @@ Limits (environment variables in the workflow): `MONITOR_CHART_TABS` (6; use 3 o
 ## The other companies email
 
 After each Khalda report is sent, the bot exports every other company your ProductionLink login can see and sends one
-separate email: a table per company with status, Hz, amps, PIP, Pd, motor temperature and vibration for each well, and
-under each value how much it moved over the data window (24 h unless you change it). It needs the Email switch on, and
-it goes to the same addresses (`REPORT_TO`).
+separate email. It starts with a list of the companies, then comes the full report of each one, made the same way as Khalda's:
+the same sections, NEW marks, 1-day charts, limits and "All wells" table, and one Excel file per company. Only the SCADA sheet part
+is not repeated. The charts of all companies are taken together at the end: at most 60 (`MONITOR_CHART_MAX_WELLS`), wells
+without any data last. The chart switch in `/monitor` counts for both emails. The first email after an update marks everything as NEW.
+It needs the Email switch on, and it goes to the same addresses (`REPORT_TO`).
+Up to 5 companies are exported at the same time, each in its own browser tab. To change this number, set
+`MONITOR_OTHERS_TABS` in `run_bot.yml` (1 = one after the other). If a well request comes in from Telegram meanwhile, no new
+company is started until the request had its turn; it waits for the open tabs to finish. If companies fail with "not ready"
+or "wells of another company", set the number to 3.
 It stops 10 minutes before the next Khalda run is due, and never takes more than 60 minutes (`MONITOR_OTHERS_MAX_MIN`).
-Companies it had no time for are named in the email and go first next time. A company that fails is tried once more,
+Companies it had no time for are named in the email and go first next time. A company that fails is tried once more alone,
 then named with the reason. New companies are found automatically. `/monitor` shows how the last one went.
 
 ## How the report is laid out
