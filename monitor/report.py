@@ -712,10 +712,97 @@ def chart_id(well):
     return f"chart-{well.encode().hex()}@esp-monitor"
 
 
-def sheet_change(text):
-    """One recommended change as HTML: what it is about in bold, then each step on its own line."""
-    head, *steps = [html.escape(x) for x in scada.steps(text)]
-    return f"<b>{head}</b>" + "".join(f"<br>• {s}" for s in steps)
+SHEET_PIC = "sheet-rows@esp-monitor"
+
+
+def _sheet_html(r, td, table, font):
+    """The SCADA sheet part of the email: checks done, changes cell by cell (Column | Now | Change to), questions with
+    their answers, a picture of the rows, and the points found by the all-column check."""
+    e = html.escape
+    recs, notes, checks = r.get("sheet") or [], r.get("sheet_notes") or [], r.get("sheet_checks") or []
+    points = r.get("sheet_points") or []
+    title = lambda t: f"<p style='{font}margin:20px 0 8px'><b>{e(t)}</b></p>"  # noqa: E731
+    new = lambda x: td("NEW" if x.get("new") else "", "color:#b42318;font-weight:600;")  # noqa: E731
+    box = "padding:8px 10px;"
+
+    def proof(x):
+        out = [e(x["why"])]
+        if x.get("quote"):
+            out.append(f"<span style='color:#6b7785'>“{e(x['quote'])}”</span>")
+        if x["state"]:
+            out.append(f"<b>{e(x['state'])}</b>")
+        if x.get("remark"):
+            out.append(f"⚠️ BEACON wrote: “{e(x['remark'])}”")
+        out += [f"Comment in the sheet, {e(c)}" for c in x.get("comments") or []]
+        return "<br><br>".join(out)
+
+    def cell_rows(x):
+        """[(column, now, change to)] of one change or answer; the row is named when there are several."""
+        cs = scada.changes(x)
+        many = len({c["where"] for c in cs}) > 1
+        return [((f"{e(c['where'])}<br>" if many else "") + e(c["col"]), e(c["old"]), e(c["new"])) for c in cs]
+
+    def head_text(x):
+        head, more = scada.told(x)
+        return f"<b>{e(head)}</b>" + "".join(f"<br>• {e(m)}" for m in more)
+
+    red, green = box + "color:#b42318;", box + "background:#fff3b0;color:#17692f;font-weight:600;"
+    plain, asks = [x for x in recs if not x.get("choices")], [x for x in recs if x.get("choices")]
+    parts = []
+    if checks:
+        parts.append(f"<p style='{font}margin:4px 0 8px'><b>Checks done this run</b></p>")
+        for c in checks:                          # what was checked, then each detail on its own line
+            head, *more = c.split(" — ")
+            parts.append(f"<p style='{font}margin:0 0 12px'>✅ <b>{e(head)}</b>" + "".join(
+                f"<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{e(m)}" for m in more) + "</p>")
+    if plain or checks:                           # neither: the check failed, and "0 changes" would read as all good
+        parts.append(title(f"Recommended changes ({len(plain)})"))
+    if plain:
+        body = []
+        for x in plain:
+            cs = cell_rows(x)
+            span = f" rowspan='{len(cs)}'" if len(cs) > 1 else ""
+            first = td(head_text(x), box).replace("<td", "<td" + span, 1)
+            last = [td(proof(x), box).replace("<td", "<td" + span, 1), new(x).replace("<td", "<td" + span, 1)]
+            if not cs:                            # nothing the bot could write: to look at by hand
+                first = td(head_text(x), box).replace("<td", "<td colspan='4'", 1)
+                body.append((first, *last))
+            for i, (col, now, to) in enumerate(cs):
+                mid = (td(col, box), td(now, red), td(to, green))
+                body.append((first, *mid, *last) if i == 0 else mid)
+        parts.append(table(("Where", "Column", "Now", "Change to", "Why", ""), body))
+        parts.append(f"<p style='{font}'>Nothing is changed by itself. Send /sheet to the Telegram bot to apply or ignore each one.</p>")
+    elif checks:
+        parts.append(f"<p style='{font}'>No changes found by these checks.</p>")
+    if asks:
+        parts.append(title(f"❓ Questions: more than one answer is possible ({len(asks)})"))
+        body = []
+        for x in asks:
+            text = []
+            for letter, c in zip("ABCDEFGH", x["choices"]):
+                text.append(f"<b>{letter}.</b> {e(c['label'])}" + "".join(
+                    f"<br>&nbsp;&nbsp;&nbsp;&nbsp;{col}: <span style='color:#b42318'>{now}</span> → <b style='color:#17692f'>{to}</b>" for col, now, to in cell_rows(c)))
+            text.append(f"<b>{'ABCDEFGH'[len(x['choices'])]}.</b> Leave the sheet as it is")
+            body.append((td(head_text(x), box), td("<br><br>".join(text), box), td(proof(x), box), new(x)))
+        parts.append(table(("Question", "Answers", "Why", ""), body))
+        parts.append(f"<p style='{font}'>Choose with the buttons in Telegram (send /sheet): the bot then writes exactly what the answer says.</p>")
+    px = r.get("sheet_pic_px")
+    if px:
+        w = min(CHART_W, px[0])
+        parts.append(f"<p style='{font}margin:16px 0 4px'><b>📋 The rows in the sheet now</b></p><p style='{font}margin:0'>"
+                     f"<img src='cid:{SHEET_PIC}' width='{w}' height='{round(w * px[1] / px[0])}' alt='Rows of the SCADA sheet' "
+                     f"style='width:{w}px;max-width:100%;height:auto;border:1px solid #d9dee3'></p>")
+    if points:
+        fresh = [p for p in points if p.get("new")]
+        if fresh:
+            parts.append(title(f"🔎 Points to look at, from all columns ({len(fresh)} new)"))
+            parts.append(table(("Row", "Well", "Column", "Now", "Problem"), [
+                tuple(td(e(p[k] or "-")) for k in ("where", "well", "col", "now", "problem")) for p in fresh]))
+        old = len(points) - len(fresh)
+        if old:
+            parts.append(f"<p style='{font}'>🔎 {old} point(s) from earlier reports are still in the sheet. "
+                         "To see them: send /sheet to the Telegram bot and press “Points to look at”.</p>")
+    return parts + [f"<p style='{font}color:#6b7785'>{e(x)}</p>" for x in notes]
 
 
 def to_html(r):
@@ -787,27 +874,9 @@ def to_html(r):
     parts.append(h2("All wells") + table(("Well", "Status", "Latest values"), [
         (td(f"<b>{e(w['well'])}</b>", "white-space:nowrap;"), td(status(n) or e(w["status"])), td(e(w["values"])))
         for w, n, _ in _all_wells(r)]))
-    recs, notes = r.get("sheet") or [], r.get("sheet_notes") or []
-    checks = r.get("sheet_checks") or []
-    if recs or notes or checks:                   # last on purpose: it is about the sheet, not about the wells
+    if r.get("sheet") or r.get("sheet_notes") or r.get("sheet_checks"):      # last on purpose: it is not about the wells
         parts.append(h2("📋 SCADA sheet"))
-        if checks:
-            parts.append(f"<p style='{font}margin:4px 0 8px'><b>Checks done this run</b></p>")
-            for c in checks:                      # what was checked, then each detail on its own line
-                head, *more = c.split(" — ")
-                parts.append(f"<p style='{font}margin:0 0 12px'>✅ <b>{e(head)}</b>" + "".join(
-                    f"<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{e(m)}" for m in more) + "</p>")
-        if recs or checks:                        # neither: the check failed, and "0 changes" would read as all good
-            parts.append(f"<p style='{font}margin:20px 0 8px'><b>Recommended changes ({len(recs)})</b></p>")
-        if recs:
-            parts.append(table(("Change", "Why", ""), [
-                (td(sheet_change(x["text"]), "padding:8px 10px;"),
-                 td(e(x["why"]) + (f"<br><br><b>{e(x['state'])}</b>" if x["state"] else ""), "padding:8px 10px;"),
-                 td("NEW" if x.get("new") else "", "color:#b42318;font-weight:600;")) for x in recs]))
-            parts.append(f"<p style='{font}'>Nothing is changed by itself. Send /sheet to the Telegram bot to apply or ignore each one.</p>")
-        elif checks:
-            parts.append(f"<p style='{font}'>No changes found by these checks.</p>")
-        parts += [f"<p style='{font}color:#6b7785'>{e(x)}</p>" for x in notes]
+        parts += _sheet_html(r, td, table, font)
     parts.append(f"<p style='{font}color:#6b7785'>Sent automatically by the ESP monitor bot. "
                  "Use /monitor in Telegram to pause, run now or change settings.</p></body></html>")
     return "".join(parts)

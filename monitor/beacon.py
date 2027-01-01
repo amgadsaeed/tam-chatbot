@@ -12,7 +12,7 @@ BEACON = "beacon@bakerhughes.com"
 _SUPPORT = re.compile(r"beacon[\w.\-]*@bakerhughes\.com$", re.I)      # they also answer from a second address
 _CUT = re.compile(r"^\s*(?:_{8,}|-{5,}.*|from:\s.*|\*from:\*.*|on .{5,120} wrote:)\s*$", re.I | re.M)
 _LINK = re.compile(
-    r"\b(?P<kind>VSD|VFD|SWB|switch\s?board|zenith|sensor)\b(?P<name>[^\n/.;:]{0,60}?)\s*(?:to be |is |are |be )*connected\s*"
+    r"\b(?P<kind>VSD|VFD|SWB|switch\s?board|zenith|sensor)\b(?P<name>[^\n/.;:]{0,60}?)\s*(?:to be |is |are |be )*(?:connected|(?:the )?same)\s*"
     r"(?:to |on |with |via )*(?P<port>RS\s?-?\s?\d{3})\s*[/,-]?\s*(?:on )?RTU\s*[-#:]?\s*(?P<rtu>\d+)", re.I)
 _DRIVE_WORD = re.compile(r"\b(VSD|VFD|SWB|switch\s?board)\b", re.I)
 _QUOTED = re.compile(r"[\"“”]\s*([A-Za-z][^\"“”\n]{1,200}?)\s*[\"“”]")
@@ -27,6 +27,11 @@ _DONE = re.compile(
     r"|\bis now available\b|\b(?:we )?have (?:changed|updated|created|marked|activated|deactivated|added|renamed|completed)\b"
     r"|\bwell created\b|\bname changed\b", re.I)
 _NOT_YET = re.compile(r"\b(?:case|ticket|unable|cannot|not|once|will|could you|can you|would you|please provide|awaiting|if)\b", re.I)
+_SWITCH = re.compile(r"\b(?:(?P<off>deactivat\w*)|(?:re-?)?activat\w*|creat(?:e|ing))\b", re.I)
+_CAVEAT = re.compile(r"\b(?:unable|not able|cannot|can't|couldn't|could not|no (?:values|data|readings?|communication|response)|not (?:communicating|responding|polling|reading|reachable)"
+                     r"|failed|offline)\b", re.I)                          # "done, but we are unable to ping the modem"
+_ASKS = re.compile(r"\b(?:(?:could|can|would|will) you|please (?:confirm|provide|advise|check|clarify|share|send))\b", re.I)
+_POLITE = re.compile(r"\blet (?:us|me) know if\b|\bif (?:you have )?any|\banything else\b", re.I)
 _TOPIC = re.compile(r"\b(?:scada|modem|sim card|new well|template|rtu|deactivate|move to inactive)\b", re.I)
 
 
@@ -34,6 +39,53 @@ def new_text(text):
     """Only what the sender typed: the quoted older messages below are dropped, or old values would come back."""
     m = _CUT.search(text or "")
     return (text[:m.start()] if m else text or "").replace("\xa0", " ").strip()
+
+
+def _sentences(text):
+    """The sentences of a message, without the greeting and everything from the signature on."""
+    text = re.split(r"^\s*(?:(?:thanks|best|kind|warm)\b[^\n]{0,20})?\bregards\b", text, maxsplit=1, flags=re.I | re.M)[0]
+    out = [re.sub(r"\s+", " ", x).strip(" \t*\u2022-") for x in re.split(r"(?<=[.!?])\s+|\n", text)]
+    return [x for x in out if x and not re.match(r"(?:hi|hello|dear|team|good (?:morning|evening|afternoon))\b[^.]{0,25}$", x, re.I)]
+
+
+def _short(text, n=200):
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+def _quote(text, well=""):
+    """The sentence of an email that shows what was asked: the one naming the well, else one with a setting, else the first."""
+    s = _sentences(text)
+    hit = next((x for x in s if well and well.lower() in x.lower() and len(x) > len(well) + 8), None) or next((x for x in s if _DETAIL.search(x)), None) or (s[0] if s else "")
+    return _short(hit)
+
+
+def _proof(text, f, others=()):
+    """The sentence naming the well, then the lines its settings were read from: what the user approves must be in it."""
+    said = _quote(text, f["well"])
+    part = _part_about(f["well"], text, others) if len(others) > 1 else text
+    lines = [_short(x) for x in _sentences(part) if _LINK.search(x)] if any(k in f for k in ("drive_rtu", "sensor_rtu")) else []
+    said = " / ".join(dict.fromkeys([said] + [x for x in lines if x not in said]))
+    return said + (" (the values are in the attached form)" if f.get("form") else "")
+
+
+def remark(text):
+    """What a BEACON reply says is still not working, or what it asks for. '' when there is nothing of the kind."""
+    parts = [y.strip() for x in _sentences(text) for y in re.split(r";\s+", x)]
+    return _short(" ".join(x for x in parts if (_CAVEAT.search(x) or _ASKS.search(x)) and not _POLITE.search(x)), 260)
+
+
+def _sides(text, names):
+    """(wells to switch off, wells to switch on) of an email that asks for both: each name belongs to the verb before it.
+    ([], []) when that is not clear for every name."""
+    marks, low = [(m.start(), bool(m["off"])) for m in _SWITCH.finditer(text)], text.lower()
+    out = {True: [], False: []}
+    for n in names:
+        at = [m.start() for m in re.finditer(r"(?<![\w-])" + re.escape(n.lower()) + r"(?![\w-])", low)] or [m.start() for m in re.finditer(r"\bsubject well\b", low)]
+        side = {next((off for pos, off in reversed(marks) if pos < a), None) for a in at}
+        if len(side) != 1 or None in side:
+            return [], []
+        out[side.pop()].append(n)
+    return out[True], out[False]
 
 
 def read_form(data):
@@ -78,6 +130,8 @@ def _links(text):
             kind, name = inner[-1].group(0), name[inner[-1].end():]
             if not name.strip():                              # "to be K095 SWB": the model stands before the word
                 name = re.split(r"\bto be\b|\bto\b|\bwith\b", before)[-1]
+        if re.search(r"\bto be\s+\S", name, re.I):           # "template for well X to be INSTRUCT"
+            name = re.split(r"\bto be\b", name, flags=re.I)[-1]
         if re.search(r"\b(?:of|the|for|subject|well|this)\b", name, re.I):
             name = ""                                         # "the VSD of the subject well": no model given
         out.update(drive_kind="VSD" if kind.upper() in ("VSD", "VFD") else "SWB",
@@ -112,19 +166,43 @@ def _request(msg):
     subject, text = msg["subject"], new_text(msg["text"])
     both = subject + "\n" + text
     base = {"time": msg["time"], "subject": re.sub(r"^(?:(?:re|fw|fwd):\s*)+", "", subject, flags=re.I).strip()}
-    links, names, out = _links(text), _names(subject, text), []
+    links, names = _links(text), _names(subject, text)
     if re.search(r"\bdeactivat", text, re.I) or (re.search(r"\bdeactivat", subject, re.I) and not _VERB.search(text)):
-        if _VERB.search(text):
-            return []                           # some wells off, others on or moved: a person has to read this one
-        return [{**base, "kind": "deactivate", "well": w} for w in names]
-    forms = [f for f in msg.get("forms") or [] if f.get("well")]
+        if not _VERB.search(text):
+            return [{**base, "kind": "deactivate", "well": w, "quote": _quote(text, w)} for w in names]
+        forms = [f for f in msg.get("forms") or [] if f.get("well")]
+        off, on = _sides(text, list(dict.fromkeys(names + [f["well"] for f in forms if f["well"].upper() not in {n.upper() for n in names}])))
+        if not (off and on) or any(f["well"].upper() in {n.upper() for n in off} for f in forms) or (links and len(on) > 1):
+            return []                           # wells moved, or not clear which is which: a person has to read this one
+        rest = [x for w in on for x in _setup(base, [f for f in forms if f["well"].upper() == w.upper()], links, text) or
+                [{**base, **links, "kind": "setup" if links else "activate", "well": w}]]
+        for f in rest:
+            f["quote"] = _proof(text, f, [x["well"] for x in msg.get("forms") or [] if x.get("well")])
+            if len(off) == len(on) == 1:        # one off, one on: the module may simply have moved
+                f["after"] = off[0]
+        return [{**base, "kind": "deactivate", "well": w, "quote": _quote(text, w)} for w in off] + rest
+    out = _ask(base, msg, text, both, links, names)
+    for f in out:
+        f["quote"] = _proof(text, f, [x["well"] for x in msg.get("forms") or [] if x.get("well")])
+    return out
+
+
+def _setup(base, forms, links, text):
+    """One setup fact per attached form."""
+    out = []
     for f in forms:
         extra = {k: f[k] for k in ("modem", "sim", "ip", "sensor", "company") if f.get(k)}
         mine = links if len(forms) == 1 else _links(_part_about(f["well"], text, [x["well"] for x in forms]))
         if not mine and f.get("model"):
             mine = {"drive_kind": "SWB" if "switch" in f.get("system", "").lower() else "VSD", "drive_name": f["model"],
                     **({"drive_rtu": f["rtu"]} if str(f.get("rtu", "")).isdigit() else {})}
-        out.append({**base, "kind": "setup", "well": f["well"], **extra, **mine})
+        out.append({**base, "kind": "setup", "well": f["well"], **extra, **mine, "form": bool(extra)})
+    return out
+
+
+def _ask(base, msg, text, both, links, names):
+    """Facts of a message that only asks for setups, names or wells to switch on."""
+    out = _setup(base, [f for f in msg.get("forms") or [] if f.get("well")], links, text)
     if out:
         return out
     m = _RENAME.search(text)
@@ -134,6 +212,8 @@ def _request(msg):
         return [{**base, **links, "kind": "rename", "well": new, "old": olds[0] if olds else ""}]
     if links and len(names) == 1:
         return [{**base, "kind": "setup", "well": names[0], **links}]
+    if re.search(r"\binstead of\b", text, re.I) and len(names) > 1:
+        return []                               # "activate A instead of B": B must not be switched on
     if re.search(r"\bactivate\b", both, re.I) and names:
         return [{**base, "kind": "activate", "well": w} for w in names]
     if links:                                   # a setup without a clear well name: the subject may hold it
@@ -147,28 +227,39 @@ def _confirms(text):
 
 def read_mails(msgs, *own_domains):
     """(facts, unclear). Later messages of a conversation replace earlier values; a BEACON 'done' confirms what was
-    asked before it. unclear: conversations about modules in which nothing could be read."""
+    asked before it, and what it says does not work is kept as `remark`. unclear: {time, subject, wells, quote, ...} of
+    messages about modules that could not be read, and of BEACON questions nobody answered (`question`)."""
+    def look(m, **kw):
+        text = new_text(m["text"])
+        names = [n for n in dict.fromkeys(_names(m["subject"], text) + [f["well"] for f in m.get("forms") or [] if f.get("well")]) if not _NOT_A_WELL.match(n)]
+        return {"time": m["time"], "subject": m["subject"], "wells": names[:6], "quote": _quote(text), **kw}
+
     convs = {}
     for m in sorted(msgs, key=lambda m: m["time"]):
         convs.setdefault(m["conv"], []).append(m)
     facts, unclear = [], []
     for items in convs.values():
-        got, topic = {}, None
+        got, topic, open_q = {}, None, None
         for m in items:
             sender = m["sender"].lower()
             if re.match(r"(?:recall:|your case|case solution|comments for case)", m["subject"], re.I):
                 continue
             if _SUPPORT.match(sender):
-                if _confirms(new_text(m["text"])):
-                    for f in got.values():
-                        f["confirmed"] = True
+                said, note = new_text(m["text"]), remark(new_text(m["text"]))
+                sure = _confirms(said)
+                for f in got.values():
+                    f["confirmed"] = f["confirmed"] or sure
+                    if f["kind"] != "deactivate" and (sure or note):
+                        f["remark"] = note
+                open_q = look(m, question=note) if _ASKS.search(note) else None
                 continue
             if sender.split("@")[-1] not in [d.lower() for d in own_domains]:
                 continue
+            open_q = None                          # our side wrote after the question
             # an attached form that could not be read completely: a person has to look, half a setup would be wrong
             new = [] if m.get("partial") else _request(m)
             if m.get("partial") or not new and _DETAIL.search(new_text(m["text"])):      # a serial number or port we could not place
-                unclear.append({"time": m["time"], "subject": m["subject"]})
+                unclear.append(look(m, partial=bool(m.get("partial"))))
             elif not new and _TOPIC.search(m["subject"] + "\n" + new_text(m["text"])):
                 topic = topic or m
             for f in new:
@@ -190,8 +281,10 @@ def read_mails(msgs, *own_domains):
                 k = f["well"].upper()
                 old = got.get(k, {})
                 keep = old if old.get("kind") == f["kind"] else {}
-                got[k] = {**keep, **f, "confirmed": False}
+                got[k] = {**keep, **f, "confirmed": False, "remark": ""}
         facts += got.values()
         if topic and not got:
-            unclear.append({"time": topic["time"], "subject": topic["subject"]})
+            unclear.append(look(topic))
+        if open_q and (got or topic):
+            unclear.append(open_q)
     return sorted(facts, key=lambda f: f["time"]), unclear

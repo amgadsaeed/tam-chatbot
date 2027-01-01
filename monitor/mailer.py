@@ -29,7 +29,8 @@ def build_message(subject, html_body, attachments, pictures=None):
     msg["Subject"] = subject
     msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER", "")
     msg["To"] = ", ".join(recipients())
-    msg.set_content("This report is best viewed as HTML. The Excel file is attached.")
+    excel = any(str(p).lower().endswith(".xlsx") for p in attachments)
+    msg.set_content("This report is best viewed as HTML." + (" The Excel file is attached." if excel else ""))
     msg.add_alternative(html_body, subtype="html")
     body = msg.get_payload()[1]
     for cid, p in (pictures or {}).items():

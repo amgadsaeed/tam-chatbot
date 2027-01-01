@@ -16,7 +16,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 
 from . import analyze as A
-from . import links, mailer, report, state
+from . import links, mailer, others, report, sheetpic, state
 from .export_flow import export_company_zip
 from .screenshots import capture_charts, sizes
 
@@ -128,7 +128,8 @@ async def _deliver(bot, notify, r, text, xlsx, charts, subject, shot=None):
         if mailer.configured():
             try:
                 await asyncio.to_thread(mailer.send_email, subject, report.to_html(r), [xlsx, *([shot] if shot else [])],
-                                        {report.chart_id(w): p for w, p in charts.items()})
+                                        {**{report.chart_id(w): p for w, p in charts.items()},
+                                         **({report.SHEET_PIC: r["sheet_pic"]} if r.get("sheet_pic") else {})})
                 sent = True
                 await notify("📧 Email sent")
             except Exception as e:
@@ -148,6 +149,33 @@ async def _deliver(bot, notify, r, text, xlsx, charts, subject, shot=None):
             await notify(f"⚠️ Telegram report failed: {str(e)[:300]}")
 
 
+async def _other_companies(bot, notify, work, started, khalda_wells):
+    """The second email. The Khalda report is already out and saved: nothing here may fail the run."""
+    login, sent = None, False
+    before = state.load()["others_result"]
+    try:
+        result, login = await others.run(B, notify, B.LoginUI(bot, CHAT_ID), _kind, work, now, started, khalda_wells)
+    except Exception as e:
+        print(traceback.format_exc())
+        result = f"Failed — {str(e)[:300] or e.__class__.__name__}" + _where(e)
+    if not result:                                   # switched off
+        return
+    sent = "companies, " in result                   # an email that went out names its own failures
+    with state.change() as st:
+        st["others_result"] = f"{started:%d %b %H:%M}: {result}"
+        if login and login.args[0] == "password":
+            st.update(paused=True, last_result="Paused — login rejected while exporting the other companies")
+    await notify(f"🏢 Other companies: {result}")
+    tell = ""
+    if login and login.args[0] == "password":
+        tell = ("🔒 ProductionLink rejected the login while exporting the other companies, so I paused the monitor to avoid "
+                "locking your account. Check the password, then press ▶️ Resume in /monitor.")
+    elif not sent and before.partition(": ")[2] != result:       # told once, not every 2 hours
+        tell = f"🏢 The other companies email: {result}"
+    if tell:
+        await bot.send_message(CHAT_ID, tell)
+
+
 async def run_once(bot, reason="scheduled"):
     """Export → analyse → charts → email and/or Telegram. Never raises. A scheduled run is silent on Telegram when
     Telegram reports are off; errors and login questions always show there."""
@@ -158,6 +186,7 @@ async def run_once(bot, reason="scheduled"):
     work = None
     status = None
     steps = []
+    finished = False
 
     async def notify(text):
         if text.startswith("⏳") and steps and steps[-1].startswith("⏳"):
@@ -224,6 +253,10 @@ async def run_once(bot, reason="scheduled"):
                 fresh = await asyncio.wait_for(links.check_for_report(r, wells, notify), 240)
             except Exception as e:                       # the report never waits for, or fails on, the sheet
                 fresh, r["sheet_notes"] = [], [f"The SCADA sheet was not checked: {str(e)[:200] or 'it took too long'}"]
+            if r.get("sheet"):
+                pic = os.path.join(work, "sheet_rows.jpg")
+                r["sheet_pic_px"] = await asyncio.to_thread(sheetpic.try_draw, r["sheet"], pic)
+                r["sheet_pic"] = pic if r["sheet_pic_px"] else ""
             text = report.to_telegram(r)
             if warns:
                 text = "⚠️ " + html.escape(" ".join(warns)) + "\n\n" + text
@@ -244,6 +277,7 @@ async def run_once(bot, reason="scheduled"):
                       last_report_text=text, last_result=f"OK — {n_new} well(s) with something new ({took})")
             state.save(st)
             await notify(f"✅ Done in {took}")
+            finished = True
         except Exception as e:
             kind = _kind(e)
             msg = str(e) or e.__class__.__name__
@@ -281,6 +315,11 @@ async def run_once(bot, reason="scheduled"):
                 await bot.send_message(CHAT_ID, tell)
             except Exception:
                 pass
+        if finished:                                 # the Khalda report is sent and saved before this starts
+            try:
+                await _other_companies(bot, notify, work, started, wells)
+            except Exception:
+                print(traceback.format_exc())
     except BaseException:
         print(traceback.format_exc())
         raise
@@ -363,6 +402,8 @@ def _panel(st):
         f"Next run: {next_run_text(st)}\n"
         f"Reports go to: {_where_to(st)}\n"
         f"1-day charts: {'on' if st['charts_on'] else 'off'}\n"
+        f"Other companies email: {'on' if st['others_on'] else 'off'}"
+        f"{' — last ' + html.escape(st['others_result']) if st['others_on'] and st['others_result'] else ''}\n"
         "<i>Login codes and errors always come here.</i>\n"
         "/account default user · /email mailbox link · /sheet SCADA sheet"
     )
@@ -373,6 +414,7 @@ def _panel(st):
         [InlineKeyboardButton(sw(st["email_on"], "Email"), callback_data="m|mail"),
          InlineKeyboardButton(sw(st["telegram_on"], "Telegram"), callback_data="m|tg"),
          InlineKeyboardButton(sw(st["charts_on"], "Charts"), callback_data="m|charts")],
+        [InlineKeyboardButton(sw(st["others_on"], "Other companies"), callback_data="m|others")],
         [InlineKeyboardButton("⚡ Sudden-change limits", callback_data="m|limits")],
         [InlineKeyboardButton("⚙️ Settings", callback_data="m|settings"),
          InlineKeyboardButton("📄 Last report", callback_data="m|last")],
@@ -469,6 +511,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif parts[1] == "charts":
         st["charts_on"] = not st["charts_on"]
         note = f"Charts {'on' if st['charts_on'] else 'off'}"
+    elif parts[1] == "others":
+        st["others_on"] = not st["others_on"]
+        note = f"Other companies email {'on' if st['others_on'] else 'off'}"
     elif parts[1] == "limits":
         view = "limits"
     elif parts[1] == "lim" and parts[2] in CHANGE_KEYS:

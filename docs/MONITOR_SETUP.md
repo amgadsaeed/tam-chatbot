@@ -56,6 +56,7 @@ Send `/monitor` to the bot:
   to stop all reports use ⏸ Pause. With Telegram off, scheduled runs send nothing there except login-code questions
   and errors. If an email cannot be sent, that report goes to Telegram instead, so it is never lost.
 - **✅/⬜ Charts** — attach the 1-day ProductionLink charts (see below).
+- **✅/⬜ Other companies** — the second email (see below).
 - **⚡ Sudden-change limits** — press Amps, Hz, PIP, Pd, Temperature or Vibration and pick a new limit, or use a
   ready-made set (Sensitive / Normal / Relaxed). Smaller number = more alerts. It applies from the next run.
 
@@ -89,6 +90,16 @@ missing it tries that well again; if it is still missing the picture is sent and
 picture of the ProductionLink page (`charts_error.png`) comes with the report. `/monitor` shows how long the last run took, step by step.
 Limits (environment variables in the workflow): `MONITOR_CHART_TABS` (6; use 3 or 1 if many charts fail),
 `MONITOR_CHART_MAX_WELLS` (60), `MONITOR_CHART_MAX_MIN` (20). At the time limit the report goes out with the charts that are ready.
+
+## The other companies email
+
+After each Khalda report is sent, the bot exports every other company your ProductionLink login can see and sends one
+separate email: a table per company with status, Hz, amps, PIP, Pd, motor temperature and vibration for each well, and
+under each value how much it moved over the data window (24 h unless you change it). It needs the Email switch on, and
+it goes to the same addresses (`REPORT_TO`).
+It stops 10 minutes before the next Khalda run is due, and never takes more than 60 minutes (`MONITOR_OTHERS_MAX_MIN`).
+Companies it had no time for are named in the email and go first next time. A company that fails is tried once more,
+then named with the reason. New companies are found automatically. `/monitor` shows how the last one went.
 
 ## How the report is laid out
 
@@ -257,7 +268,16 @@ ones also come on Telegram with an **Apply** and an **Ignore** button. Nothing i
 - A removed well becomes *Inactive*. Rows are never deleted. A well must be missing from ProductionLink in two runs first.
 - On the Khalda tab ProductionLink decides about Online and Inactive, because an email can be weeks old.
 - If a well got another module, the bot also recommends *Inactive* for the old module's row.
-- An email the bot cannot read for certain is listed as "Please check this email by hand", without an Apply button.
+- Each change shows the column, the value now and the new value, with the sentence from the email and any warning from BEACON.
+- **Questions:** when more than one answer is possible, the bot sends one message per question with a picture of the rows.
+  Each answer (A, B, C...) shows exactly what it writes. Press one and it is written at once. The last answer always leaves the
+  sheet as it is, and the bot does not ask again. At most 4 questions come after one report; `/sheet` shows the rest.
+- A question about an email is asked only once: after your answer it does not come back.
+- **Points to look at:** every run also checks every column of every tab for values that look wrong (a modem or SIM number with a
+  wrong length, text in the wrong column, the same SIM or well on two modules, empty cells on Online rows). New ones are in the email;
+  the button **Points to look at** under `/sheet` shows all of them. The bot never changes these itself.
+- The picture is drawn from the sheet's data; it is not a photo of the Google page. Yellow cells change: red is now, green is after.
+- An email the bot cannot read for certain is listed as "Please check this email by hand".
 - Changes of drive, switchboard or connection can only come from the emails: the ProductionLink export does not show them.
 - Each line says "confirmed by BEACON" or "asked, not confirmed yet".
 - Only the Khalda tab is compared with ProductionLink. Emails are used for all tabs.

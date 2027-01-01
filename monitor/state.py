@@ -18,6 +18,9 @@ DEFAULTS = {
     "email_on": True,          # send each report by email
     "telegram_on": False,      # send each report on Telegram (login codes and errors always go there)
     "charts_on": True,         # attach a 1-day ProductionLink chart of the wells that need a look
+    "others_on": True,         # second email: the wells of the other companies
+    "others_done": {},         # company id -> time it was last tried (the longest waiting goes first)
+    "others_result": "",       # how the second email went
     "limits": dict(DEFAULT_LIMITS),
     "last_run": None,          # ISO time (Cairo) of the last finished run
     "last_result": "",         # short text: ok / error message
@@ -31,6 +34,9 @@ DEFAULTS = {
     "sheet_recs": [],          # recommended changes to the SCADA sheet
     "sheet_seen": [],          # ids already announced
     "sheet_ignored": [],       # ids the user does not want to see again
+    "sheet_answered": [],      # ids of questions about an email that were answered with a change
+    "sheet_points": [],        # result of the all-column check
+    "sheet_points_seen": [],   # ids of those that were already in a report
     "last_report_text": "",    # last Telegram summary, for the "Last report" button
 }
 

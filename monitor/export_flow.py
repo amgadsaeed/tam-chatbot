@@ -1,4 +1,4 @@
-"""ProductionLink: export Facility Parameters for the whole KHALDA PETROLEUM COMPANY and download the zip.
+"""ProductionLink: export Facility Parameters for a whole company (Khalda unless told otherwise) and download the zip.
 
 `B` is the running bot module (bot.py). Its helpers are reused: find_in_frames, click, logged_in,
 ensure_logged_in, open_search_box, close_search_box, click_well_result, get_current_well_name, SITE_URL.
@@ -12,7 +12,8 @@ COMPANY_NAME = "KHALDA PETROLEUM COMPANY"
 COMPANY_PFMID = "4d74dd13-dfb2-40ea-82bb-0fe18b930942"
 FILE_PREFIX = "KHALDA_PETROLEUM_COMPANY_"
 
-COMPANY_LINK = f'a[pfmid="{COMPANY_PFMID}"]'
+KHALDA = {"name": COMPANY_NAME, "pfmid": COMPANY_PFMID}
+ANY_COMPANY = 'a[pfmkind="company"][pfmid]'          # every company in ProductionLink's list is a link like this
 GRID_VIEW = 'a[href="#measurementtblFrame"], a[onclick*="showTabularView"]'
 FACILITY = "a[onclick*=\"getTableForPropType('1','1'\"], a[onclick*=\"getTableForPropType\"][onclick*=\"Facility Parameter\"]"
 EXPORT_ICON = "#espDataExport"
@@ -44,6 +45,28 @@ async def click_export_ok(page, tries=8):
     return False
 
 
+def norm(text):
+    """'Gemsa Petroleum Co.' -> 'GEMSA_PETROLEUM_CO': the way ProductionLink writes a company in a file name."""
+    return re.sub(r"[^A-Z0-9]+", "_", str(text or "").upper()).strip("_")
+
+
+def file_prefix(company):
+    return FILE_PREFIX if company["pfmid"] == COMPANY_PFMID else norm(company["name"]) + "_"
+
+
+def is_ours(name, prefix):
+    """The export file of this company: its name, then the date. 'GPC_' must not match 'GPC_NORTH_12_18_2026...'."""
+    return re.match(re.escape(norm(prefix)) + r"_\d", norm(name)) is not None
+
+
+def shows_company(shown, company):
+    """Does the page's title name this company? ProductionLink may add '(12 wells)' or cut a long name with '...'."""
+    text = re.sub(r"\(\s*\d+\s*wells?\s*\)", "", str(shown or ""), flags=re.I).strip()
+    cut = re.search(r"(\.{2,}|…)$", text)
+    a, b = norm(text), norm(company["name"])
+    return bool(a) and (a == b or bool(cut and len(a) >= 5 and b.startswith(a)))
+
+
 def parse_count(text):
     m = re.search(r"(\d+)\s*/\s*(\d+)", text or "")
     return (int(m.group(1)), int(m.group(2))) if m else (None, None)
@@ -56,7 +79,7 @@ def pick_status_row(rows, prefix, not_before, known_names=None):
     not depend on clocks; otherwise its time must be at/after `not_before` (5 min allowance)."""
     if known_names is not None:
         for i, r in enumerate(rows):
-            if not r.get("name", "").startswith(prefix) or r["name"] in known_names:
+            if not is_ours(r.get("name", ""), prefix) or r["name"] in known_names:
                 continue
             st = r.get("status", "").strip().lower()
             if st == "success":
@@ -67,7 +90,7 @@ def pick_status_row(rows, prefix, not_before, known_names=None):
         return None
     floor = not_before - timedelta(minutes=5)          # small clock difference allowance
     for i, r in enumerate(rows):
-        if not r.get("name", "").startswith(prefix):
+        if not is_ours(r.get("name", ""), prefix):
             continue
         try:
             t = datetime.strptime(r.get("time", "").strip(), "%m/%d/%Y %H:%M:%S")
@@ -89,10 +112,45 @@ async def _js(fr, script, arg=None):
     return await fr.evaluate(script, arg)
 
 
-async def _open_company(B, page, notify):
-    fr, link = await B.find_in_frames(page, COMPANY_LINK, timeout=20)
+async def _open_site(B, page, notify, login_ui):
+    if not await B.logged_in(page):
+        await notify("🌐 Opening ProductionLink...")
+        await page.goto(B.SITE_URL, wait_until="domcontentloaded")
+        await B.ensure_logged_in(page, login_ui, notify)
+        await asyncio.sleep(STEP_WAIT)
+
+
+async def list_companies(B, page, notify, login_ui):
+    """The companies this login can see, without Khalda: [{"name", "pfmid", "wells"}]. "wells" is None if not shown."""
+    await _open_site(B, page, notify, login_ui)
+    await B.find_in_frames(page, ANY_COMPANY, timeout=40)
+    found, before = {}, -1
+    for _ in range(6):                                # the list fills in bit by bit: stop when it no longer grows
+        for fr in page.frames:
+            try:
+                rows = await _js(fr, """(sel) => [...document.querySelectorAll(sel)].map(a => ({
+                    name: a.getAttribute('displayname') || a.textContent || '', pfmid: a.getAttribute('pfmid') || '',
+                    count: (a.querySelector('.wellCountSpan') || {}).textContent || ''}))""", ANY_COMPANY)
+            except Exception:
+                continue
+            for r in rows:
+                name = re.sub(r"\(\s*\d+\s*wells?\s*\)", "", r["name"], flags=re.I).strip()
+                n = re.search(r"\d+", r["count"])
+                if name and re.fullmatch(r"[\w-]+", r["pfmid"]):
+                    found[r["pfmid"]] = {"name": " ".join(name.split()), "pfmid": r["pfmid"],
+                                         "wells": int(n.group()) if n else None}
+        if found and len(found) == before:
+            break
+        before = len(found)
+        await asyncio.sleep(3)
+    return [c for c in found.values() if c["pfmid"] != COMPANY_PFMID and norm(c["name"]) != norm(COMPANY_NAME)]
+
+
+async def _open_company(B, page, notify, company=KHALDA):
+    title, khalda = company["name"], company["pfmid"] == COMPANY_PFMID
+    fr, link = await B.find_in_frames(page, f'a[pfmid="{company["pfmid"]}"]', timeout=20)
     if link:
-        await notify("🏢 Opening KHALDA PETROLEUM COMPANY...")
+        await notify(f"🏢 Opening {title}...")
         await B.click(link)
     else:
         await notify("🔍 Company link not visible; searching for it...")
@@ -102,15 +160,23 @@ async def _open_company(B, page, notify):
         box = await B.open_search_box(page, frame)
         await B.click(box)
         await box.evaluate("el => { el.value = ''; el.focus(); }")
-        await page.keyboard.type(COMPANY_NAME, delay=60)
+        await page.keyboard.type(title, delay=60)
         await asyncio.sleep(2.5)
-        if not await B.click_well_result(page, COMPANY_NAME):
+        if not await B.click_well_result(page, title):
             await page.keyboard.press("Enter")
         await B.close_search_box(page, frame)
     await asyncio.sleep(STEP_WAIT)
     name = (await B.get_current_well_name(page)) or ""
-    if name and "KHALDA" not in name.upper():
-        raise ExportError(f"Expected KHALDA PETROLEUM COMPANY to be open, but the page shows '{name}'.")
+    if khalda:
+        if name and "KHALDA" not in name.upper():
+            raise ExportError(f"Expected {title} to be open, but the page shows '{name}'.")
+        return
+    for _ in range(10):                               # stricter: one company's wells must never go under another's name
+        if shows_company(name, company):
+            return
+        await asyncio.sleep(2)
+        name = (await B.get_current_well_name(page)) or ""
+    raise ExportError(f"Expected {title} to be open, but the page shows '{name or 'no name'}'.")
 
 
 async def _click_step(B, page, sel, label, notify, timeout=40):
@@ -196,17 +262,15 @@ async def _open_status(B, page, notify):
     return sfr or fr
 
 
-async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_fn):
-    """Run the whole export. Returns (zip_path, expected_well_names, tag_count_text, warnings)."""
+async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_fn, company=KHALDA, max_wait=None):
+    """Run the whole export. Returns (zip_path, expected_well_names, tag_count_text, warnings).
+    max_wait: seconds to wait for ProductionLink to build the file."""
+    khalda = company["pfmid"] == COMPANY_PFMID
+    max_wait = max_wait or STATUS_MAX_WAIT
     os.makedirs(out_dir, exist_ok=True)
     warnings = []
-    if not await B.logged_in(page):
-        await notify("🌐 Opening ProductionLink...")
-        await page.goto(B.SITE_URL, wait_until="domcontentloaded")
-        await B.ensure_logged_in(page, login_ui, notify)
-        await asyncio.sleep(STEP_WAIT)
-
-    await _open_company(B, page, notify)
+    await _open_site(B, page, notify, login_ui)
+    await _open_company(B, page, notify, company)
     await _click_step(B, page, GRID_VIEW, "Grid View", notify)
     await _click_step(B, page, FACILITY, "Facility Parameters", notify)
     fr = await _click_step(B, page, EXPORT_ICON, "Export", notify)
@@ -277,7 +341,9 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
 
     tag_txt = await _js(fr, "() => (document.getElementById('selectedExportTagAliasCountSpan') || {}).innerText || ''")
     n_tags, _ = parse_count(tag_txt)
-    if n_tags != EXPECTED_TAGS:
+    if not khalda and n_tags == 0:
+        raise ExportError("No parameters are ticked in the export window.")
+    if khalda and n_tags != EXPECTED_TAGS:
         warnings.append(f"Selected parameters count is {tag_txt.strip()} (expected {EXPECTED_TAGS}); "
                         f"someone may have changed the export selection.")
         await notify("⚠️ " + warnings[-1])
@@ -318,7 +384,7 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
         while zip_path is None:
             sfr = await _open_status(B, page, notify)
             rows = await _read_status_rows(sfr)
-            idx = pick_status_row(rows, FILE_PREFIX, clicked_at, known_names)
+            idx = pick_status_row(rows, file_prefix(company), clicked_at, known_names)
             if idx == "failed":
                 raise ExportError("ProductionLink reports the export as failed.")
             if idx is not None:
@@ -334,10 +400,13 @@ async def export_company_zip(B, page, notify, login_ui, window_h, out_dir, now_f
                 await _close_status_dialog(sfr)
                 break
             await _close_status_dialog(sfr)
-            if waited >= STATUS_MAX_WAIT:
-                raise ExportError(f"The export was not ready after {STATUS_MAX_WAIT // 60} minutes.")
+            if waited >= max_wait:
+                other = [r["name"] for r in rows if r["name"] not in (known_names or ()) and
+                         not is_ours(r["name"], file_prefix(company))] if known_names is not None else []
+                raise ExportError(f"The export was not ready after {max_wait // 60} minutes."
+                                  + (f" New files with another name: {', '.join(other[:3])}" if other else ""))
             await notify(f"⏳ Not ready yet ({rows[0]['status'] if rows else 'no rows'}) — {waited // 60} min so far, "
-                         f"waiting up to {STATUS_MAX_WAIT // 60} min")
+                         f"waiting up to {max_wait // 60} min")
             await asyncio.sleep(STATUS_POLL)
             waited += STATUS_POLL + 5
     finally:
